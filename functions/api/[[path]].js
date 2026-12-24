@@ -72,7 +72,7 @@ export async function onRequest({ request, env }) {
   const accessCode = typeof env.ACCESS_CODE === 'string' ? env.ACCESS_CODE.trim() : '';
   const givenCode = String(request.headers.get('X-Access-Code') || '').trim();
   if (accessCode && givenCode !== accessCode) {
-    return fail('访问口令不正确', 401);
+    return fail(`访问口令不正确（云端记录长度 ${accessCode.length} 位）`, 401);
   }
 
   const db = env.DB;

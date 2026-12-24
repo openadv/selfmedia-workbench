@@ -613,7 +613,11 @@ $('#access-submit').onclick = async () => {
     sessionStorage.setItem('wb_access_code', code);
     $('#access-gate').classList.add('hidden');
     $('#access-error').textContent = '';
-  } catch { $('#access-error').textContent = '口令不正确，再试一次'; }
+  } catch (e) {
+    $('#access-error').textContent = e?.message === '需要访问口令'
+      ? '口令不正确，再试一次'
+      : (e?.message || '连接失败，请稍后重试');
+  }
 };
 
 (async () => {
