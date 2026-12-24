@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f7f8fa">
+  <title>自媒体工作台 · V1</title>
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <div id="access-gate" class="gate hidden">
+    <div class="gate-card">
+      <h2>输入访问口令</h2>
+      <p>这个工作台不公开，请输入你在 Cloudflare 设置的访问口令。</p>
+      <input id="access-input" type="password" placeholder="访问口令" autocomplete="off">
+      <button id="access-submit" class="btn primary">进入</button>
+      <p id="access-error" class="err"></p>
+    </div>
+  </div>
+
+  <div class="layout">
+    <aside class="sidebar">
+      <div class="brand"><span class="brand-mark">📺</span><div><strong>自媒体工作台</strong><small>V1 · 数据回填与诊断</small></div></div>
+      <nav class="side-nav" id="side-nav">
+        <button data-view="overview" class="active"><span>📊</span>账号总览</button>
+        <button data-view="analysis"><span>🔍</span>内容分析</button>
+        <button data-view="calendar"><span>📅</span>工作日历</button>
+        <button data-view="pipeline"><span>✍️</span>创作流水线</button>
+        <button data-view="archive"><span>🗂️</span>素材与档案</button>
+        <button data-view="settings"><span>⚙️</span>设置</button>
+      </nav>
+      <div class="side-foot">数据全在云端 · 不落工作电脑<br>热榜与流水线在 V2 接入</div>
+    </aside>
+
+    <main class="main" id="main">
+      <header class="topbar">
+        <div><h1 id="page-title">账号总览</h1><p id="page-sub">五平台数据手动回填，按「发布后几小时」诊断</p></div>
+        <div class="top-actions">
+          <button id="btn-add" class="btn">＋ 新增定稿视频</button>
+          <button id="btn-fill" class="btn primary">回填数据</button>
+        </div>
+      </header>
+      <div id="view-root"></div>
+    </main>
+
+    <nav class="bottom-nav" id="bottom-nav">
+      <button data-view="today" class="active"><span>📅</span>今日</button>
+      <button data-view="topics"><span>💡</span>选题</button>
+      <button data-view="materials"><span>📝</span>素材</button>
+      <button data-view="mine"><span>👤</span>我的</button>
+    </nav>
+  </div>
+
+  <div id="modal" class="modal hidden"><div class="modal-backdrop" data-close></div><div class="modal-panel" id="modal-panel"></div></div>
+  <div id="drawer" class="drawer hidden"><div class="modal-backdrop" data-close></div><div class="drawer-panel" id="drawer-panel"></div></div>
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="./app.js" type="module"></script>
+</body>
+</html>

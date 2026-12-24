@@ -1,0 +1,14 @@
+{
+  "name": "selfmedia-workbench",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler pages dev public --d1=DB --local --port 8788",
+    "deploy": "wrangler pages deploy public",
+    "test:diagnose": "node --test lib/diagnose.test.js"
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  }
+}

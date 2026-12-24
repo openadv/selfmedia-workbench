@@ -1,0 +1,9 @@
+﻿name = "selfmedia-workbench"
+compatibility_date = "2026-12-01"
+pages_build_output_dir = "./public"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "selfmedia-workbench"
+# 本地开发用 "local" 占位；部署前在 Cloudflare 控制台创建 D1 后替换成真实 database_id
+database_id = "a0e0be19-e8e0-482e-ae53-2f69b2668644"
