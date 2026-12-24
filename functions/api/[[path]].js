@@ -1,4 +1,5 @@
 import { diagnose, getWindow, DEFAULT_CONFIG } from '../../lib/diagnose.js';
+import { callAI, modelStatus, DEFAULT_PROFILE, BUILTIN_CRITERIA } from '../../lib/ai.js';
 
 const json = (data, status = 200) => new Response(JSON.stringify(data), {
   status,
@@ -7,6 +8,38 @@ const json = (data, status = 200) => new Response(JSON.stringify(data), {
 const fail = (message, status = 400) => json({ error: message }, status);
 const now = () => new Date().toISOString();
 const uid = () => crypto.randomUUID();
+
+const NEW_TABLES = [
+  `CREATE TABLE IF NOT EXISTS notes (
+    id TEXT PRIMARY KEY, kind TEXT NOT NULL DEFAULT 'life', text TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT '', used INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS projects (
+    id TEXT PRIMARY KEY, title TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'dialogue',
+    stage TEXT NOT NULL DEFAULT 'topic', topic TEXT NOT NULL DEFAULT '', angle TEXT NOT NULL DEFAULT '',
+    script TEXT NOT NULL DEFAULT '', review TEXT NOT NULL DEFAULT '', cover_texts TEXT NOT NULL DEFAULT '[]',
+    cover_template TEXT NOT NULL DEFAULT 'bold', cover_ratio TEXT NOT NULL DEFAULT '3:4',
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS versions (
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL, stage TEXT NOT NULL,
+    content TEXT NOT NULL, created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS chats (
+    id TEXT PRIMARY KEY, project_id TEXT NOT NULL, stage TEXT NOT NULL,
+    role TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS profile (
+    key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL
+  )`
+];
+
+const schemaReady = new WeakSet();
+async function ensureSchema(db) {
+  if (schemaReady.has(db)) return;
+  for (const sql of NEW_TABLES) await db.prepare(sql).run();
+  schemaReady.add(db);
+}
 
 function parseFields(row) {
   try { return JSON.parse(row.fields_json || '[]'); } catch { return []; }
@@ -18,13 +51,15 @@ function parseReport(row) {
   if (!row) return null;
   try { return JSON.parse(row.report_json); } catch { return null; }
 }
+function parseJson(text, fallback) {
+  try { return JSON.parse(text); } catch { return fallback; }
+}
 function labelMap(fields) {
   return Object.fromEntries(fields.map(f => [f.key, f.label]));
 }
 function typeMap(fields) {
   return Object.fromEntries(fields.map(f => [f.key, f.type]));
 }
-
 async function readBody(request) {
   try { return await request.json(); } catch { return {}; }
 }
@@ -34,7 +69,6 @@ export async function onRequest({ request, env }) {
   const path = url.pathname.replace(/^\/api\/?/, '').replace(/\/$/, '');
   const parts = path ? path.split('/') : [];
 
-  // 访问口令：在 Cloudflare Pages 环境变量设置 ACCESS_CODE 后启用，避免链接裸奔公网
   if (env.ACCESS_CODE && request.headers.get('X-Access-Code') !== env.ACCESS_CODE) {
     return fail('访问口令不正确', 401);
   }
@@ -43,14 +77,21 @@ export async function onRequest({ request, env }) {
   if (!db) return fail('D1 数据库未绑定，请检查 Cloudflare Pages 的 D1 绑定', 500);
 
   try {
-    // GET /api/bootstrap（也兼容 /api/）
+    await ensureSchema(db);
+
+    // GET /api/bootstrap
     if (request.method === 'GET' && (parts.length === 0 || (parts.length === 1 && parts[0] === 'bootstrap'))) {
-      const [platformRows, settingRows, contentRows, snapshotRows, diagnosisRows] = await Promise.all([
+      const [platformRows, settingRows, contentRows, snapshotRows, diagnosisRows, noteRows, projectRows, versionRows, chatRows, profileRows] = await Promise.all([
         db.prepare('SELECT * FROM platforms ORDER BY rowid').all(),
         db.prepare('SELECT * FROM settings').all(),
         db.prepare('SELECT * FROM contents ORDER BY publish_at DESC, created_at DESC').all(),
         db.prepare('SELECT * FROM snapshots ORDER BY filled_at ASC').all(),
-        db.prepare('SELECT * FROM diagnoses ORDER BY created_at ASC').all()
+        db.prepare('SELECT * FROM diagnoses ORDER BY created_at ASC').all(),
+        db.prepare('SELECT * FROM notes ORDER BY created_at DESC').all(),
+        db.prepare('SELECT * FROM projects ORDER BY updated_at DESC').all(),
+        db.prepare('SELECT * FROM versions ORDER BY created_at ASC').all(),
+        db.prepare('SELECT * FROM chats ORDER BY created_at ASC').all(),
+        db.prepare('SELECT * FROM profile').all()
       ]);
       const platforms = (platformRows.results || []).map(r => ({
         id: r.id, name: r.name, fields: parseFields(r),
@@ -70,37 +111,177 @@ export async function onRequest({ request, env }) {
         });
       }
       const diagBySnapshot = {};
-      for (const d of (diagnosisRows.results || [])) {
-        diagBySnapshot[d.snapshot_id] = parseReport(d);
-      }
-
+      for (const d of (diagnosisRows.results || [])) diagBySnapshot[d.snapshot_id] = parseReport(d);
       const contents = (contentRows.results || []).map(c => {
         const snaps = snapsByContent[c.id] || [];
         const latest = snaps[snaps.length - 1] || null;
         return {
-          ...c,
-          snapshots: snaps,
-          snapshot_count: snaps.length,
-          latest_snapshot: latest,
+          ...c, snapshots: snaps, snapshot_count: snaps.length, latest_snapshot: latest,
           latest_report: latest ? (diagBySnapshot[latest.id] || null) : null
         };
       });
 
       const since30 = new Date(Date.now() - 30 * 86400000).toISOString();
-      const platformMap = Object.fromEntries(platforms.map(p => [p.id, p]));
       const overview = platforms.map(p => {
         const items = contents.filter(c => c.platform === p.id && c.publish_at >= since30);
-        const recentViews = items.reduce((sum, c) => sum + (c.latest_snapshot?.metrics?.views || 0), 0);
-        const lastFilled = items.map(c => c.latest_snapshot?.filled_at).filter(Boolean).sort().pop() || null;
         return {
           ...p,
-          recent_30d_views: recentViews,
+          recent_30d_views: items.reduce((sum, c) => sum + (c.latest_snapshot?.metrics?.views || 0), 0),
           content_count_30d: items.length,
-          last_filled_at: lastFilled
+          last_filled_at: items.map(c => c.latest_snapshot?.filled_at).filter(Boolean).sort().pop() || null
         };
       });
 
-      return json({ platforms, diagnoseConfig, contents, overview });
+      const versionsByProject = {};
+      for (const v of (versionRows.results || [])) (versionsByProject[v.project_id] ||= []).push(v);
+      const chatsByProject = {};
+      for (const c of (chatRows.results || [])) (chatsByProject[c.project_id] ||= []).push(c);
+      const projects = (projectRows.results || []).map(p => ({
+        ...p,
+        cover_texts: parseJson(p.cover_texts, []),
+        versions: versionsByProject[p.id] || [],
+        chats: chatsByProject[p.id] || []
+      }));
+
+      const profile = { ...DEFAULT_PROFILE, ...Object.fromEntries((profileRows.results || []).map(r => [r.key, r.value])) };
+      return json({
+        platforms, diagnoseConfig, contents, overview,
+        notes: noteRows.results || [],
+        projects,
+        profile,
+        aiStatus: modelStatus(env)
+      });
+    }
+
+    // 素材本
+    if (parts.length === 1 && parts[0] === 'notes') {
+      if (request.method === 'POST') {
+        const body = await readBody(request);
+        const text = String(body.text || '').trim();
+        if (!text) return fail('内容不能为空');
+        const kind = ['life', 'fact', 'idea'].includes(body.kind) ? body.kind : 'life';
+        const id = uid(), t = now();
+        await db.prepare('INSERT INTO notes (id, kind, text, source, used, created_at) VALUES (?, ?, ?, ?, 0, ?)')
+          .bind(id, kind, text, String(body.source || ''), t).run();
+        return json({ id, kind, text, source: String(body.source || ''), created_at: t }, 201);
+      }
+    }
+    if (request.method === 'PATCH' && parts.length === 2 && parts[0] === 'notes') {
+      const body = await readBody(request);
+      await db.prepare('UPDATE notes SET used = ? WHERE id = ?').bind(body.used ? 1 : 0, parts[1]).run();
+      return json({ ok: true });
+    }
+    if (request.method === 'DELETE' && parts.length === 2 && parts[0] === 'notes') {
+      await db.prepare('DELETE FROM notes WHERE id = ?').bind(parts[1]).run();
+      return json({ ok: true });
+    }
+
+    // 创作项目
+    if (parts.length === 1 && parts[0] === 'projects' && request.method === 'POST') {
+      const body = await readBody(request);
+      const title = String(body.title || '').trim() || '未命名选题';
+      const id = uid(), t = now();
+      await db.prepare('INSERT INTO projects (id, title, source, stage, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)')
+        .bind(id, title, String(body.source || 'dialogue'), 'topic', t, t).run();
+      return json({ id, title, source: body.source || 'dialogue', stage: 'topic', created_at: t }, 201);
+    }
+    if (parts.length === 2 && parts[0] === 'projects') {
+      const id = parts[1];
+      if (request.method === 'GET') {
+        const p = await db.prepare('SELECT * FROM projects WHERE id = ?').bind(id).first();
+        if (!p) return fail('项目不存在', 404);
+        const [vs, cs] = await Promise.all([
+          db.prepare('SELECT * FROM versions WHERE project_id = ? ORDER BY created_at ASC').bind(id).all(),
+          db.prepare('SELECT * FROM chats WHERE project_id = ? ORDER BY created_at ASC').bind(id).all()
+        ]);
+        return json({ ...p, cover_texts: parseJson(p.cover_texts, []), versions: vs.results || [], chats: cs.results || [] });
+      }
+      if (request.method === 'PATCH') {
+        const body = await readBody(request);
+        const allowed = ['title', 'source', 'stage', 'topic', 'angle', 'script', 'review', 'cover_template', 'cover_ratio'];
+        const sets = [], vals = [];
+        for (const k of allowed) if (body[k] !== undefined) { sets.push(`${k} = ?`); vals.push(body[k]); }
+        if (Array.isArray(body.cover_texts)) { sets.push('cover_texts = ?'); vals.push(JSON.stringify(body.cover_texts)); }
+        if (!sets.length) return fail('没有可保存的字段');
+        sets.push('updated_at = ?'); vals.push(now(), id);
+        await db.prepare(`UPDATE projects SET ${sets.join(', ')} WHERE id = ?`).bind(...vals).run();
+        return json({ ok: true });
+      }
+      if (request.method === 'DELETE') {
+        await Promise.all([
+          db.prepare('DELETE FROM versions WHERE project_id = ?').bind(id).run(),
+          db.prepare('DELETE FROM chats WHERE project_id = ?').bind(id).run(),
+          db.prepare('DELETE FROM projects WHERE id = ?').bind(id).run()
+        ]);
+        return json({ ok: true });
+      }
+    }
+
+    // POST /api/projects/:id/ai —— 核心：带档案与判据调 AI，产物与对话自动存档
+    if (request.method === 'POST' && parts.length === 3 && parts[0] === 'projects' && parts[2] === 'ai') {
+      const id = parts[1];
+      const p = await db.prepare('SELECT * FROM projects WHERE id = ?').bind(id).first();
+      if (!p) return fail('项目不存在', 404);
+      const body = await readBody(request);
+      const stage = ['topic', 'angle', 'script', 'review', 'cover', 'chat'].includes(body.stage) ? body.stage : 'chat';
+      const userText = String(body.message || '').trim();
+      if (!userText) return fail('说点什么再发吧');
+
+      const [profileRows, noteRows] = await Promise.all([
+        db.prepare('SELECT * FROM profile').all(),
+        db.prepare('SELECT * FROM notes ORDER BY created_at DESC LIMIT 40').all()
+      ]);
+      const profile = { ...DEFAULT_PROFILE, ...Object.fromEntries((profileRows.results || []).map(r => [r.key, r.value])) };
+      const notes = noteRows.results || [];
+
+      // 组装上下文：让模型看到当前项目已有产物
+      const context = `【当前项目】${p.title}\n当前阶段：${p.stage}\n选题：${p.topic || '（未定）'}\n角度：${p.angle || '（未定）'}\n逐字稿：${p.script || '（未写）'}\n`;
+      const result = await callAI({
+        env, stage, profile, notes,
+        messages: [
+          { role: 'assistant', content: context },
+          { role: 'user', content: userText }
+        ]
+      });
+
+      const fieldOf = { topic: 'topic', angle: 'angle', script: 'script', review: 'review', cover: 'cover_texts' };
+      const key = fieldOf[stage];
+      const updates = [], vals = [];
+      if (key) {
+        updates.push(`${key} = ?`);
+        vals.push(key === 'cover_texts' ? JSON.stringify([result.text]) : result.text);
+      }
+      if (body.advanceTo) { updates.push('stage = ?'); vals.push(body.advanceTo); }
+      updates.push('updated_at = ?'); vals.push(now(), id);
+      await db.prepare(`UPDATE projects SET ${updates.join(', ')} WHERE id = ?`).bind(...vals).run();
+
+      const t = now();
+      await Promise.all([
+        db.prepare('INSERT INTO chats (id, project_id, stage, role, content, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+          .bind(uid(), id, p.stage, 'user', userText, t).run(),
+        db.prepare('INSERT INTO chats (id, project_id, stage, role, content, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+          .bind(uid(), id, p.stage, 'assistant', result.text, t).run(),
+        db.prepare('INSERT INTO versions (id, project_id, stage, content, created_at) VALUES (?, ?, ?, ?, ?)')
+          .bind(uid(), id, p.stage, result.text, t).run()
+      ]);
+      return json({ text: result.text, model: result.model, fallback: result.fallback });
+    }
+
+    // 档案中心
+    if (parts.length === 1 && parts[0] === 'profile' && request.method === 'PUT') {
+      const body = await readBody(request);
+      const allowed = ['criteria', 'about', 'fingerprint', 'corpus'];
+      for (const k of allowed) {
+        if (typeof body[k] === 'string') {
+          await db.prepare('INSERT INTO profile (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at')
+            .bind(k, body[k], now()).run();
+        }
+      }
+      return json({ ok: true, criteriaBuiltin: BUILTIN_CRITERIA });
+    }
+    if (request.method === 'POST' && parts.length === 2 && parts[0] === 'profile' && parts[1] === 'reset') {
+      await db.prepare('DELETE FROM profile WHERE key = ?').bind('criteria').run();
+      return json({ ok: true, criteria: BUILTIN_CRITERIA });
     }
 
     // POST /api/contents
@@ -109,19 +290,15 @@ export async function onRequest({ request, env }) {
       const title = String(body.title || '').trim();
       const platform = String(body.platform || '');
       const publishAt = body.publish_at ? new Date(body.publish_at).toISOString() : null;
-      if (!title || !platform || !publishAt || Number.isNaN(Date.parse(publishAt))) {
-        return fail('标题、平台、发布时间必填');
-      }
+      if (!title || !platform || !publishAt || Number.isNaN(Date.parse(publishAt))) return fail('标题、平台、发布时间必填');
       const exists = await db.prepare('SELECT id FROM platforms WHERE id = ?').bind(platform).first();
       if (!exists) return fail('未知平台');
-      const t = now();
-      const id = uid();
+      const t = now(), id = uid();
       await db.prepare('INSERT INTO contents (id, title, platform, publish_at, status, note, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
         .bind(id, title, platform, publishAt, body.status || 'published', String(body.note || ''), t, t).run();
       return json({ id, title, platform, publish_at: publishAt }, 201);
     }
 
-    // /api/contents/:id
     if (parts.length === 2 && parts[0] === 'contents') {
       const id = parts[1];
       if (request.method === 'GET') {
@@ -146,7 +323,6 @@ export async function onRequest({ request, env }) {
       }
     }
 
-    // POST /api/contents/:id/snapshots —— 核心：只填数字 → 算数据年龄 → 出诊断
     if (request.method === 'POST' && parts.length === 3 && parts[0] === 'contents' && parts[2] === 'snapshots') {
       const id = parts[1];
       const content = await db.prepare('SELECT * FROM contents WHERE id = ?').bind(id).first();
@@ -165,26 +341,17 @@ export async function onRequest({ request, env }) {
       if (!Object.keys(metrics).length) return fail('至少填写一个数字');
 
       const filledAt = body.filled_at ? new Date(body.filled_at).toISOString() : now();
-      const publishAt = content.publish_at;
-      const dataAgeMinutes = Math.max(0, (Date.parse(filledAt) - Date.parse(publishAt)) / 60000);
+      const dataAgeMinutes = Math.max(0, (Date.parse(filledAt) - Date.parse(content.publish_at)) / 60000);
       const settingRow = await db.prepare("SELECT value FROM settings WHERE key = 'diagnose_config'").first();
       let config = DEFAULT_CONFIG;
       try { config = { ...DEFAULT_CONFIG, ...JSON.parse(settingRow?.value || '{}') }; } catch {}
       const window = getWindow(dataAgeMinutes, config);
-
-      // 同平台、同数据年龄窗口的历史快照（不含本次）
       const histRows = await db.prepare('SELECT metrics_json FROM snapshots WHERE platform = ? AND window = ? AND filled_at < ?')
         .bind(content.platform, window, filledAt).all();
-      const historicalMetrics = (histRows.results || []).map(parseMetrics);
-
       const report = diagnose({
-        platform: content.platform,
-        metrics,
-        dataAgeMinutes,
-        historicalMetrics,
-        fieldLabels: labelMap(fields),
-        fieldTypes: typeMap(fields),
-        config
+        platform: content.platform, metrics, dataAgeMinutes,
+        historicalMetrics: (histRows.results || []).map(parseMetrics),
+        fieldLabels: labelMap(fields), fieldTypes: typeMap(fields), config
       });
       const snapId = uid(), diagId = uid(), t = now();
       await db.prepare('INSERT INTO snapshots (id, content_id, platform, filled_at, data_age_minutes, window, metrics_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
@@ -194,7 +361,6 @@ export async function onRequest({ request, env }) {
       return json({ snapshot: { id: snapId, filled_at: filledAt, data_age_minutes: Math.round(dataAgeMinutes), window, metrics }, report }, 201);
     }
 
-    // PATCH /api/platforms/:id —— 更新字段模板或粉丝/获赞总览
     if (request.method === 'PATCH' && parts.length === 2 && parts[0] === 'platforms') {
       const id = parts[1];
       const row = await db.prepare('SELECT * FROM platforms WHERE id = ?').bind(id).first();
@@ -214,7 +380,6 @@ export async function onRequest({ request, env }) {
       return json({ id, fields, followers, total_likes: totalLikes, overview_updated_at: overviewUpdated });
     }
 
-    // PUT /api/settings
     if (request.method === 'PUT' && parts.length === 1 && parts[0] === 'settings') {
       const body = await readBody(request);
       if (body.diagnose_config && typeof body.diagnose_config === 'object') {
