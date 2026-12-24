@@ -15,6 +15,12 @@ CREATE TABLE IF NOT EXISTS contents (
   publish_at TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'published',
   note TEXT NOT NULL DEFAULT '',
+  video_url TEXT NOT NULL DEFAULT '',
+  cover_url TEXT NOT NULL DEFAULT '',
+  caption TEXT NOT NULL DEFAULT '',
+  transcript TEXT NOT NULL DEFAULT '',
+  author TEXT NOT NULL DEFAULT '',
+  public_stats TEXT NOT NULL DEFAULT '{}',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   FOREIGN KEY (platform) REFERENCES platforms(id)
@@ -37,6 +43,7 @@ CREATE TABLE IF NOT EXISTS diagnoses (
   snapshot_id TEXT NOT NULL,
   content_id TEXT NOT NULL,
   report_json TEXT NOT NULL,
+  deep_json TEXT,
   created_at TEXT NOT NULL
 );
 
@@ -92,6 +99,68 @@ CREATE TABLE IF NOT EXISTS profile (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL,
   updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS hotlist_cache (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS hotlist_items (
+  id TEXT PRIMARY KEY,
+  platform TEXT NOT NULL,
+  rank INTEGER NOT NULL DEFAULT 0,
+  title TEXT NOT NULL,
+  hot TEXT NOT NULL DEFAULT '',
+  url TEXT NOT NULL DEFAULT '',
+  tag TEXT NOT NULL DEFAULT '',
+  is_news INTEGER NOT NULL DEFAULT 0,
+  verdict TEXT NOT NULL DEFAULT 'unscreened',
+  evidence TEXT NOT NULL DEFAULT '',
+  judgement TEXT NOT NULL DEFAULT '',
+  path TEXT NOT NULL DEFAULT '',
+  reason TEXT NOT NULL DEFAULT '',
+  screened_at TEXT,
+  batch_at TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS topics (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'dialogue',
+  status TEXT NOT NULL DEFAULT 'pooled',
+  evidence TEXT NOT NULL DEFAULT '',
+  judgement TEXT NOT NULL DEFAULT '',
+  note TEXT NOT NULL DEFAULT '',
+  platform TEXT NOT NULL DEFAULT '',
+  hot_id TEXT NOT NULL DEFAULT '',
+  project_id TEXT NOT NULL DEFAULT '',
+  angle TEXT NOT NULL DEFAULT '',
+  script TEXT NOT NULL DEFAULT '',
+  review TEXT NOT NULL DEFAULT '',
+  cover_texts TEXT NOT NULL DEFAULT '[]',
+  draft_status TEXT NOT NULL DEFAULT 'pending',
+  draft_error TEXT NOT NULL DEFAULT '',
+  draft_at TEXT,
+  cover_template TEXT NOT NULL DEFAULT 'bold',
+  cover_ratio TEXT NOT NULL DEFAULT '3:4',
+  confirmed INTEGER NOT NULL DEFAULT 0,
+  revision_count INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+-- 纠偏记忆：用户每次对话纠偏 / 局部改句 / 改封面文字都沉淀在这里，
+-- 下次 AI 出题、定方向、写稿、做封面时自动带上，不重复犯同样的偏差
+CREATE TABLE IF NOT EXISTS preferences (
+  id TEXT PRIMARY KEY,
+  scope TEXT NOT NULL DEFAULT 'voice',
+  rule TEXT NOT NULL,
+  replacement TEXT NOT NULL DEFAULT '',
+  origin TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_snapshots_content ON snapshots(content_id, filled_at);

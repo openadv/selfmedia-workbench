@@ -26,20 +26,29 @@ const state = {
   view: 'overview',
   platformFilter: 'all',
   archiveTab: 'life',
+  topicsTab: 'pool',
+  topicFilter: 'all',
+  hotPlatform: 'all',
   pipelineProjectId: null,
   pipelineStage: 'topic',
-  cover: { title: '', subtitle: '', template: 'bold', ratio: '3:4' }
+  cover: { title: '', subtitle: '', template: 'bold', ratio: '3:4', options: [] },
+  topicCover: null,
+  reviseLevel: 'angle',
+  reviseLevelManual: false,
+  editingSentence: null
 };
 
 const VIEW_TITLES = {
-  overview: ['账号总览', '五平台数据手动回填，按「发布后几小时」诊断'],
-  analysis: ['内容分析', '每期诊断报告与爆款母体判断'],
+  overview: ['账号总览', '导入视频文案 + 后台数字回填，按数据年龄做深度诊断'],
+  analysis: ['内容分析', '数据归因 · 为什么好/不好 · 定点改法 · 母体裂变'],
   calendar: ['工作日历', '已发内容与创作计划按日期排布'],
   pipeline: ['创作流水线', '选题 → 脚本方向 → 逐字稿 → 审稿 → 封面，全程带档案与判据'],
   archive: ['素材与档案', '生活素材本、一级素材台账与判据内核'],
   settings: ['设置', '模型状态、诊断口径、五平台字段模板'],
+  topiclib: ['选题库', 'AI 自动选题 → 定方向 → 写逐字稿 → 做封面，你只确认与纠偏'],
+  hotlist: ['热榜观察', 'ISAS 五家热榜 · 不当选题，只做对照物与压力测试'],
   today: ['今日', '待回填提醒与随手记'],
-  topics: ['选题', '项目池与 AI 选题'],
+  topics: ['选题', '选题库与热榜观察'],
   materials: ['素材', '一句话随手记'],
   mine: ['我的', '账号数据快照与诊断报告']
 };
@@ -69,17 +78,56 @@ function toast(msg) {
 }
 function showGate() { $('#access-gate').classList.remove('hidden'); $('#access-input').focus(); }
 function closeModal() { $('#modal').classList.add('hidden'); }
-function closeDrawer() { $('#drawer').classList.add('hidden'); }
+function closeDrawer() { $('#drawer').classList.add('hidden'); state.drawerContentId = null; }
 function openModal(html) { $('#modal-panel').innerHTML = html; $('#modal').classList.remove('hidden'); }
 function openDrawer(html) { $('#drawer-panel').innerHTML = html; $('#drawer').classList.remove('hidden'); }
-async function load() { state.data = await api('bootstrap'); render(); }
+let draftLoopRunning = false;
+async function load() {
+  state.data = await api('bootstrap');
+  render();
+  if (state.data.pendingDrafts > 0 && !draftLoopRunning) finishDrafts(true);
+}
 
-function reportHtml(report) {
+function deepHtml(deep, contentId) {
+  if (!deep) return `<div class="deep-callout"><div><b>✦ AI 深度复盘</b><div style="font-size:12px;color:var(--sub);margin-top:3px">把数据、漏斗和逐字稿对上：为什么好、为什么不好、定位到哪句改、怎么防止再犯。</div></div>
+    <button class="btn primary sm" data-action="deep-diagnose" data-id="${contentId}">生成深度复盘</button></div>`;
+  const good = (deep.whyGood || []).map(g => `<div class="deep-item"><div class="evi">${esc(g.evidence)}</div><div>${esc(g.why)}</div>${g.keep ? `<div class="keep">保留动作：${esc(g.keep)}</div>` : ''}</div>`).join('') || '<div class="muted">暂无明显强项</div>';
+  const bad = (deep.whyBad || []).map(b => `<div class="deep-item"><div class="evi">${esc(b.evidence)}</div><div>${esc(b.why)}</div>${b.stage ? `<div class="stage">环节：${esc(b.stage)}</div>` : ''}</div>`).join('') || '<div class="muted">暂无明显短板</div>';
+  const fixes = (deep.fixes || []).map((f, i) => `<div class="fix-card">
+    <div class="fix-evi">${esc(f.evidence || f.cause)}</div>
+    ${f.cause ? `<div><b>病因</b>${esc(f.cause)}</div>` : ''}
+    ${f.locate ? `<div><b>定位</b>${esc(f.locate)}</div>` : ''}
+    ${f.rewrite ? `<div><b>改成</b>${esc(f.rewrite)}</div>` : ''}
+    ${f.prevent ? `<div class="fix-prevent"><span>下次预防：${esc(f.prevent)}</span><button class="btn sm" data-action="save-prevent" data-id="${contentId}" data-index="${i}">记入 AI 记忆</button></div>` : ''}
+  </div>`).join('');
+  const m = deep.mother || {};
+  const motherBlock = (m.reusable?.length || m.splits?.length || m.gap) ? `<div class="report-section"><h5>母体复用与裂变</h5>
+    ${m.reusable?.length ? `<div class="reuse-list">${m.reusable.map(r => `<div>· ${esc(r)}</div>`).join('')}</div>` : ''}
+    ${m.splits?.length ? `<div class="split-list">${m.splits.map((s, i) => `<div class="split-item"><b>${i + 1}. ${esc(s.title)}</b><div>依据：${esc(s.evidence || '')}</div>${s.judgement ? `<div>判断：${esc(s.judgement)}</div>` : ''}</div>`).join('')}</div>` : ''}
+    ${m.gap ? `<div class="notes">${esc(m.gap)}</div>` : ''}
+    ${m.splits?.length ? `<div class="form-actions" style="margin-top:10px"><button class="btn primary sm" data-action="mother-split" data-id="${contentId}">裂变选题一键入选题库并成稿</button></div>` : ''}
+  </div>` : '';
+  return `<div class="deep-report">
+    <div class="deep-verdict">${esc(deep.verdict || '深度复盘完成')}</div>
+    <div class="deep-grid"><div class="deep-col good"><h5>为什么好 · 数据证据</h5>${good}</div><div class="deep-col bad"><h5>为什么不好 · 数据证据</h5>${bad}</div></div>
+    ${fixes ? `<div class="report-section"><h5>具体怎么改（只改问题处，不整条重做）</h5>${fixes}</div>` : ''}
+    ${motherBlock}
+    <div class="form-actions"><button class="btn sm" data-action="deep-diagnose" data-id="${contentId}">重新深度复盘</button></div>
+  </div>`;
+}
+
+function reportHtml(report, contentId = '') {
   if (!report) return '<div class="empty">暂无诊断</div>';
   const chips = (report.comparisons || []).map(c => {
     const cls = c.status === 'good' ? 'good' : c.status === 'bad' ? 'bad' : '';
     return `<span class="chip ${cls}">${esc(c.label)} ${esc(c.display)}${c.deltaText ? ' · ' + esc(c.deltaText) : ''}</span>`;
   }).join('');
+  const funnel = (report.funnel?.steps || []).length ? `<div class="funnel-row">${report.funnel.steps.map(s =>
+    `<div class="funnel-step ${s.status}"><span>${esc(s.label)}</span><b>${esc(s.display)}</b>${s.deltaText ? `<small>${esc(s.deltaText)}</small>` : ''}</div>`
+  ).join('')}</div>` : '';
+  const chains = (report.rootCause || []).filter(r => !['开头', '中段', '价值', '收尾', '分发', '涨粉'].includes(r.stage) || report.window !== '0-2h').map(r =>
+    `<div class="cause-chain"><b>${esc(r.stage)}</b>${esc(r.chain)}</div>`
+  ).join('');
   const issues = (report.issues || []).map(i =>
     `<div class="issue ${i.rule?.includes('0–2') ? 'ok' : ''}"><b>${esc(i.title)}</b><p>${esc(i.evidence)} <span style="opacity:.7">｜${esc(i.rule || '')}</span></p></div>`
   ).join('');
@@ -91,17 +139,20 @@ function reportHtml(report) {
     <div class="report-head"><h4>${esc(report.headline)}</h4><span class="tag ${report.baselineReady ? 'blue' : 'amber'}">${esc(report.windowLabel)} · ${report.baselineReady ? '基线已启用' : '基线不足'}</span></div>
     <div style="font-size:12px;color:var(--sub)">${esc(report.dataAgeText)}｜同平台同窗口历史样本 ${report.baselineSamples} 条</div>
     <div class="metric-chips">${chips || '<span class="chip">未填写指标</span>'}</div>
+    ${funnel ? `<div class="report-section"><h5>转化漏斗</h5>${funnel}</div>` : ''}
+    ${chains ? `<div class="report-section"><h5>数据证据链 · 好在哪 / 断在哪</h5>${chains}</div>` : ''}
     <div class="report-section"><h5>问题落在哪一步</h5>${issues}</div>
     <div class="report-section"><h5>下次怎么改</h5>${actions}</div>
     <div class="report-section"><h5>是否够格入母体</h5>
-      <div class="mother ${mother.qualified ? 'yes' : ''}"><b>${mother.qualified ? '✅ 够格入母体' : '暂不入母体'}</b><div>${esc(mother.reason || '')}</div>${mother.criteria ? `<div style="margin-top:4px;opacity:.8">判定线：${esc(mother.criteria)}</div>` : ''}</div>
+      <div class="mother ${mother.qualified ? 'yes' : ''}"><b>${mother.qualified ? '✅ 够格入母体' : '暂不入母体'}</b><div>${esc(mother.reason || '')}</div>${mother.criteria ? `<div style="margin-top:4px;opacity:.8">判定线：${esc(mother.criteria)}</div>` : ''}${mother.gap ? `<div style="margin-top:4px;color:var(--amber)">${esc(mother.gap)}</div>` : ''}${mother.splitHints?.length ? `<div style="margin-top:6px">${mother.splitHints.map(h => `· ${esc(h)}`).join('<br>')}</div>` : ''}</div>
     </div>
+    ${contentId ? deepHtml(report.deep, contentId) : ''}
     ${(report.notes || []).length ? `<div class="notes">${report.notes.map(n => `<div>· ${esc(n)}</div>`).join('')}</div>` : ''}
   </div>`;
 }
 
 function contentRows(items, { compact = false } = {}) {
-  if (!items.length) return '<div class="empty"><b>还没有定稿视频</b>先点右上角「新增定稿视频」，再回填后台数字。</div>';
+  if (!items.length) return '<div class="empty"><b>还没有定稿视频</b>点右上角「导入视频 / 文案」，贴链接或逐字稿即可。</div>';
   const platformName = Object.fromEntries((state.data?.platforms || []).map(p => [p.id, p.name]));
   const head = compact
     ? '<tr><th>内容</th><th>发布时间</th><th>数据年龄</th><th>播放</th><th>状态</th></tr>'
@@ -113,9 +164,10 @@ function contentRows(items, { compact = false } = {}) {
     const status = !c.snapshot_count ? '<span class="tag amber">待回填</span>'
       : r?.mother?.qualified ? '<span class="tag green">已入母体</span>'
       : '<span class="tag blue">已诊断</span>';
+    const titleCell = `<button class="linkbtn" data-action="content-detail" data-id="${c.id}">${esc(c.title)}</button>${(c.transcript || c.caption) ? ' <span class="tag" style="font-size:10px">有文案</span>' : ''}`;
     const cells = compact
-      ? `<td class="title-cell">${esc(c.title)}</td><td>${shortTime(c.publish_at)}</td><td>${esc(age)}</td><td>${num(m.views)}</td><td>${status}</td>`
-      : `<td class="title-cell">${esc(c.title)}</td><td>${esc(platformName[c.platform] || c.platform)}</td><td>${shortTime(c.publish_at)}</td><td>${esc(age)}</td><td>${num(m.views)}</td><td>${num(m.likes)}</td><td>${formatMetric(m.completion, 'pct')}</td><td>${status}</td>`;
+      ? `<td class="title-cell">${titleCell}</td><td>${shortTime(c.publish_at)}</td><td>${esc(age)}</td><td>${num(m.views)}</td><td>${status}</td>`
+      : `<td class="title-cell">${titleCell}</td><td>${esc(platformName[c.platform] || c.platform)}</td><td>${shortTime(c.publish_at)}</td><td>${esc(age)}</td><td>${num(m.views)}</td><td>${num(m.likes)}</td><td>${formatMetric(m.completion, 'pct')}</td><td>${status}</td>`;
     return `<tr data-content="${c.id}">${cells}</tr>`;
   }).join('');
   return `<div class="table-wrap"><table><thead>${head}</thead><tbody>${body}</tbody></table></div>`;
@@ -149,8 +201,10 @@ function renderOverview() {
 
 function renderAnalysis() {
   const items = state.data.contents.filter(c => c.latest_report);
-  if (!items.length) return '<div class="card"><div class="empty"><div class="big">◎</div><b>还没有诊断报告</b>在「回填数据」里填一次后台数字，报告会立刻生成。</div></div>';
-  return items.map(c => `<div class="card"><div class="card-head"><h2>${esc(c.title)}</h2><button class="btn sm" data-action="detail" data-id="${c.id}">查看时间轴</button></div>${reportHtml(c.latest_report)}</div>`).join('');
+  if (!items.length) return '<div class="card"><div class="empty"><div class="big">◎</div><b>还没有诊断报告</b>导入视频链接或回填一次后台数字，报告会立刻生成。</div></div>';
+  return items.map(c => `<div class="card"><div class="card-head"><h2>${esc(c.title)}</h2>
+    <div style="display:flex;gap:6px;flex-wrap:wrap"><button class="btn sm" data-action="content-detail" data-id="${c.id}">看文案 / 逐字稿</button><button class="btn sm" data-action="detail" data-id="${c.id}">查看时间轴</button></div></div>
+    ${reportHtml(c.latest_report, c.id)}</div>`).join('');
 }
 
 function quickNoteHtml(kindDefault = 'life') {
@@ -183,7 +237,7 @@ function renderMine() {
   const diagnosed = contents.filter(c => c.latest_report).slice(0, 3);
   return `<div class="platform-grid">${cards}</div>
     <div class="card"><div class="card-head"><h2>最近诊断</h2><button class="btn sm primary" data-action="fill">回填数据</button></div>
-    ${diagnosed.length ? diagnosed.map(c => reportHtml(c.latest_report)).join('') : '<div class="empty">还没有诊断报告</div>'}</div>`;
+    ${diagnosed.length ? diagnosed.map(c => reportHtml(c.latest_report, c.id)).join('') : '<div class="empty">还没有诊断报告</div>'}</div>`;
 }
 
 function renderCalendar() {
@@ -256,15 +310,29 @@ function renderSettings() {
   return `<div class="card"><div class="card-head"><h2>AI 模型状态</h2><span class="tag ${ai.spark || ai.agnes ? 'green' : 'amber'}">${ai.spark || ai.agnes ? '已就绪' : '未配置'}</span></div>
     <div class="form-grid">
       <div class="note-item" style="margin:0"><div><div class="txt">Agnes 3.0-flash</div><div class="meta">写稿 / 审稿主力 · ${ai.agnes ? '已配置 AGNES_API_KEY' : '缺少 AGNES_API_KEY'}</div></div><span class="tag ${ai.agnes ? 'green' : 'amber'}">${ai.agnes ? '在线' : '待配'}</span></div>
-      <div class="note-item" style="margin:0"><div><div class="txt">讯飞星火 Spark Lite</div><div class="meta">选题 / 封面文字轻任务 · ${ai.spark ? '已配置 SPARK_API_KEY' : '缺少 SPARK_API_KEY'}</div></div><span class="tag ${ai.spark ? 'green' : 'amber'}">${ai.spark ? '在线' : '待配'}</span></div>
+      <div class="note-item" style="margin:0"><div><div class="txt">讯飞星火 Spark Lite</div><div class="meta">选题 / 热榜筛选 / 封面文字轻任务 · ${ai.spark ? '已配置 SPARK_API_KEY' : '缺少 SPARK_API_KEY'}</div></div><span class="tag ${ai.spark ? 'green' : 'amber'}">${ai.spark ? '在线' : '待配'}</span></div>
+      <div class="note-item" style="margin:0"><div><div class="txt">起零数据 ISAS 热榜</div><div class="meta">抖音 / 头条 / B站 / 腾讯 / 网易五家 · ${ai.isas ? '已配置 ISAS_TOKEN' : '缺少 ISAS_TOKEN'}</div></div><span class="tag ${ai.isas ? 'green' : 'amber'}">${ai.isas ? '在线' : '待配'}</span></div>
+      <div class="note-item" style="margin:0"><div><div class="txt">免登录公开数据直采</div><div class="meta">抖音 / B 站标题·文案·标签·点赞收藏评论分享 · 内置，无需配置</div></div><span class="tag green">在线</span></div>
+      <div class="note-item" style="margin:0"><div><div class="txt">解析服务兜底（可选）</div><div class="meta">小红书 / 视频号等 · ${ai.parser ? '已配置 PARSE_API_BASE' : '未配置，抖音B站仍走内置直采'}</div></div><span class="tag ${ai.parser ? 'green' : 'amber'}">${ai.parser ? '在线' : '可选'}</span></div>
     </div>
-    <p style="font-size:12px;color:var(--sub);margin:14px 0 0">在 Cloudflare 项目「变量和密钥」里点「添加密钥」：名称填 <b>AGNES_API_KEY</b> / <b>SPARK_API_KEY</b>，值为各自 API Key，保存后重新部署一次。可选自定义 <b>AGNES_BASE_URL</b>、<b>AGNES_MODEL</b>、<b>SPARK_BASE_URL</b>、<b>SPARK_MODEL</b>。只配一家也能跑，会自动回退。</p></div>
+    <div class="notes" style="margin-top:10px">内置直采：贴抖音 / B 站链接免登录取标题、文案、标签与点赞/收藏/评论/分享；小红书等其它平台可配 PARSE_API_BASE 兜底（自建 Douyin_TikTok_Download_API 或合规按次 API，环境变量 PARSE_API_BASE / PARSE_API_TOKEN / PARSE_API_MODE）。注意：抖音详情接口不返回播放量，后台独有指标（播放量、2s 跳出率、5s 完播率、完播率、平均播放时长、经济播放占比、吸粉量）仍需从创作者后台回填。</div>
+    <p style="font-size:12px;color:var(--sub);margin:14px 0 0">在 Cloudflare 项目「变量和密钥」里点「添加密钥」：名称填 <b>AGNES_API_KEY</b> / <b>SPARK_API_KEY</b> / <b>ISAS_TOKEN</b>，值为各自密钥，保存后重新部署一次。热榜 Token 只存服务端环境变量，不进前端与聊天。可选自定义 <b>AGNES_BASE_URL</b>、<b>AGNES_MODEL</b>、<b>SPARK_BASE_URL</b>、<b>SPARK_MODEL</b>。模型只配一家也能跑，会自动回退。</p></div>
   <div class="card"><h3>诊断口径（攒够 5–10 条真实数据后再校准）</h3>
     <div class="form-grid"><div class="field"><label>启用基线所需同窗口样本数</label><input type="number" min="1" id="cfg-min" value="${cfg.minBaselineSamples}"></div>
     <div class="field"><label>入母体完播率倍率</label><input type="number" min="1" step="0.1" id="cfg-mother" value="${cfg.motherCompletionMultiplier}"></div>
     <div class="field"><label>2s 跳出经验高阈值（%）</label><input type="number" min="0" step="0.1" id="cfg-bounce" value="${cfg.bounce2sHighPct}"></div>
     <div class="field"><label>5s 完播经验低阈值（%）</label><input type="number" min="0" step="0.1" id="cfg-finish" value="${cfg.finish5sLowPct}"></div></div>
-    <div class="form-actions"><button class="btn primary sm" data-action="save-config">保存口径</button></div></div>${platformCards}`;
+    <div class="form-actions"><button class="btn primary sm" data-action="save-config">保存口径</button></div></div>${platformCards}
+  <div class="card"><div class="card-head"><h3>已学纠偏记忆（${(state.data.preferences || []).length} 条）</h3><span class="tag purple">对话改源头 · 改一句 · 改封面，都会记在这里</span></div>
+    <p style="font-size:12px;color:var(--sub);margin:0 0 10px">AI 之后每次自动选题、定方向、写逐字稿、做封面都会带上这些规则，不用重复纠正。</p>
+    ${(state.data.preferences || []).map(p => `<div class="note-item"><div><div class="meta"><span class="tag">${esc(PREF_SCOPE_LABELS[p.scope] || p.scope)}</span> · ${shortTime(p.created_at)}</div>
+      <div class="txt">${esc(p.rule)}${p.replacement ? ` <span style="color:var(--accent2)">→ ${esc(p.replacement)}</span>` : ''}</div></div>
+      <button class="btn sm danger" data-action="del-pref" data-id="${p.id}">删除</button></div>`).join('') || '<div class="empty">还没有纠偏记忆。去选题库改一次选题、改一句稿或改封面文字，AI 就会记住。</div>'}
+    <div class="form-actions" style="flex-wrap:wrap">
+      <input id="pref-rule" placeholder="手动加一条：比如「别用其实开头」" style="flex:1;min-width:200px">
+      <select id="pref-scope">${Object.entries(PREF_SCOPE_LABELS).map(([k, l]) => `<option value="${k}">${l}</option>`).join('')}</select>
+      <button class="btn sm primary" data-action="add-pref">添加规则</button>
+    </div></div>`;
 }
 
 function currentProject() {
@@ -273,35 +341,10 @@ function currentProject() {
   return projects.find(p => p.id === state.pipelineProjectId) || projects[0];
 }
 
-function renderCoverStudio(p, raw) {
-  const options = Array.isArray(raw) ? raw : (raw ? [String(raw)] : []);
-  const first = options[0] || '';
-  const lines = first.split('\n').map(s => s.trim()).filter(Boolean);
-  const guessTitle = lines.find(s => /主标题|封面一句|标题[：:]/.test(s))?.replace(/^.*[：:]/, '') || lines[0] || p.title;
-  const guessSub = lines.find(s => /副标题[：:]/.test(s))?.replace(/^.*[：:]/, '') || '';
-  if (!state.cover.title) state.cover.title = guessTitle;
-  if (!state.cover.subtitle) state.cover.subtitle = guessSub;
-  const opts = options.length ? `<div style="font-size:11px;color:var(--muted);margin-bottom:6px">AI 给的封面文字候选（点一下套用）</div><div class="suggest-row">${options.map((o, i) => `<button class="suggest" data-action="apply-cover-opt" data-id="${i}">方案 ${i + 1}</button>`).join('')}</div>` : '';
-  const tplBtns = Object.entries(window.CoverStudio.TEMPLATES).map(([k, l]) => `<button class="cover-opt ${state.cover.template === k ? 'active' : ''}" data-action="cover-tpl" data-id="${k}">${l}</button>`).join('');
-  const sizeBtns = Object.keys(window.CoverStudio.SIZES).map(k => `<button class="cover-opt ${state.cover.ratio === k ? 'active' : ''}" data-action="cover-size" data-id="${k}">${k}</button>`).join('');
-  return `<div class="cover-studio">
-    <div><div class="cover-preview-wrap"><canvas id="cover-canvas"></canvas></div>
-      <div style="display:flex;gap:8px;margin-top:10px"><button class="btn primary sm" style="flex:1" data-action="download-cover">下载 PNG</button></div></div>
-    <div>
-      ${opts}
-      <div class="field"><label>封面主标题（点字直接改）</label><textarea id="cover-title" rows="2">${esc(state.cover.title)}</textarea></div>
-      <div class="field" style="margin-top:10px"><label>副标题（可选）</label><input id="cover-subtitle" value="${esc(state.cover.subtitle)}"></div>
-      <div style="margin-top:14px"><div style="font-size:11px;color:var(--muted);margin-bottom:6px">模板</div><div class="cover-options">${tplBtns}</div></div>
-      <div><div style="font-size:11px;color:var(--muted);margin-bottom:6px">尺寸</div><div class="cover-options">${sizeBtns}</div></div>
-      <div class="form-actions"><button class="btn sm" data-action="save-cover-text">保存封面文字</button></div>
-    </div>
-  </div>`;
-}
-
-function drawCover() {
-  const canvas = $('#cover-canvas');
-  if (!canvas || !window.CoverStudio) return;
-  window.CoverStudio.render(canvas, state.cover);
+function renderCoverStudio(p) {
+  const spec = coverFromData(p);
+  if (state.cover._pid !== p.id || !state.cover.title) state.cover = { ...spec, _pid: p.id };
+  return coverStudioHtml(state.cover, 'pipeline');
 }
 
 function renderPipeline() {
@@ -312,8 +355,10 @@ function renderPipeline() {
   const stageIdx = STAGES.findIndex(s => s.key === state.pipelineStage);
   const tabs = STAGES.map((s, i) => `<button class="stage-tab ${s.key === state.pipelineStage ? 'active' : ''} ${p[s.field] ? 'done' : ''}" data-action="stage-tab" data-id="${s.key}"><span class="n">${i + 1}</span>${s.label}</button>`).join('');
   const artifact = p[stageDef.field];
-  const artifactHtml = stageDef.key === 'cover' ? renderCoverStudio(p, artifact) :
-    (artifact ? nl2br(artifact) : `<div class="empty" style="display:block"><div class="big">${stageIdx === 0 ? '💡' : '✦'}</div><b>${stageDef.label}还没生成</b>${esc(stageDef.hint)}</div>`);
+  const artifactHtml = stageDef.key === 'cover' ? renderCoverStudio(p)
+    : stageDef.key === 'script' && artifact
+      ? `<div class="hint-strip">点每句末尾「改这句」，只改这一句并让 AI 记住，不整篇重写；要从源头改说话方式，在左侧直接说。</div>${sentenceRowsHtml(artifact, 'project')}`
+      : (artifact ? nl2br(artifact) : `<div class="empty" style="display:block"><div class="big">${stageIdx === 0 ? '💡' : '✦'}</div><b>${stageDef.label}还没生成</b>${esc(stageDef.hint)}</div>`);
   const chats = (p.chats || []).map(c => `<div class="msg ${c.role}"><div class="who">${c.role === 'user' ? '我' : 'AI 搭档'}</div>${nl2br(c.content)}</div>`).join('');
   const versions = (p.versions || []).slice(-8).reverse().map(v => `<div class="version-item"><span>${esc(v.stage)} · ${shortTime(v.created_at)}</span><button class="linkbtn" data-action="view-version" data-id="${v.id}">查看</button></div>`).join('') || '<div style="color:var(--muted);font-size:11px">暂无历史版本</div>';
   const suggestions = {
@@ -351,26 +396,244 @@ function renderPipeline() {
   </div>`;
 }
 
-function renderTopics() {
-  const projects = state.data.projects || [];
-  const list = projects.map(p => `<div class="note-item"><div><div class="txt"><b>${esc(p.title)}</b></div><div class="meta">阶段：${STAGES.find(s => s.key === p.stage)?.label || p.stage} · 来源：${esc(p.source)}</div></div>
-    <button class="btn sm primary" data-action="open-project" data-id="${p.id}">进入</button></div>`).join('') || '<div class="empty">还没有选题，点右上角新建创作</div>';
-  return `<div class="card"><div class="card-head"><h2>选题与项目池</h2><span class="tag purple">母体裂变 &gt; 对话 &gt; 热榜</span></div>${list}</div>
-    <div class="card"><div class="card-head"><h3>素材里的一句话</h3></div>
-      ${(state.data.notes || []).slice(0, 5).map(n => `<div class="note-item"><div class="txt">${nl2br(n.text)}</div><button class="btn sm" data-action="use-note" data-id="${n.id}">拿去创作</button></div>`).join('') || '<div class="empty">先去「素材」记一句</div>'}
+const HOT_SOURCE_NAMES = {
+  douyin: '抖音', toutiao: '今日头条', bilibili: '哔哩哔哩',
+  tencent: '腾讯新闻', netease: '网易新闻'
+};
+const TOPIC_SOURCE_LABELS = {
+  mother: '母体裂变', dialogue: '对话选题', material: '生活素材', hot: '热榜观察'
+};
+const HOT_VERDICT_LABELS = {
+  fit: '可做候选', reference: '仅参考', skipped: '没跟', pooled: '已入选题库', unscreened: '未筛选'
+};
+
+function draftBadge(t) {
+  if (t.draft_status === 'ready') return '<span class="tag green">成稿已就绪</span>';
+  if (t.draft_status === 'failed') return '<span class="tag amber">成稿待重试</span>';
+  return '<span class="tag blue">AI 成稿中…</span>';
+}
+const snippet = (s, n = 110) => {
+  const clean = String(s || '').replace(/\s+/g, ' ').trim();
+  return clean.length > n ? clean.slice(0, n) + '…' : clean;
+};
+
+// 封面文字行：主标题｜副标题｜模板｜尺寸
+const COVER_TPL = { '大字报': 'bold', '底部横条': 'bar', '居中留白': 'center', bold: 'bold', bar: 'bar', center: 'center' };
+const COVER_RATIOS = ['3:4', '4:3', '9:16'];
+const PREF_SCOPE_LABELS = { topic: '选题偏好', angle: '方向偏好', voice: '说话方式', sentence: '逐句改法', cover: '封面文字' };
+const REVISE_LEVELS = {
+  topic: { label: '调选题', desc: '选题 + 方向 + 稿 + 审稿 + 封面全部从源头重算', chain: '选题 → 方向 → 逐字稿 → 审稿 → 封面' },
+  angle: { label: '调方向', desc: '选题不动，方向 + 稿 + 审稿 + 封面重算', chain: '方向 → 逐字稿 → 审稿 → 封面' },
+  voice: { label: '调说话方式', desc: '选题与方向不动，只重算逐字稿 + 审稿 + 封面', chain: '逐字稿 → 审稿 → 封面' }
+};
+
+function parseCoverLine(line) {
+  const parts = String(line || '').split(/[｜|]/).map(s => s.trim());
+  const out = { title: parts[0] || '', subtitle: '', template: '', ratio: '' };
+  for (const p of parts.slice(1)) {
+    if (!p) continue;
+    if (COVER_RATIOS.includes(p)) out.ratio = p;
+    else if (COVER_TPL[p]) out.template = COVER_TPL[p];
+    else if (/^副标题[：:]/.test(p)) out.subtitle = p.replace(/^副标题[：:]/, '').trim();
+    else if (!out.subtitle) out.subtitle = p;
+  }
+  return out;
+}
+function coverLine(spec) {
+  return [spec.title || '', spec.subtitle || '', COVER_TPL[spec.template] ? spec.template : 'bold', COVER_RATIOS.includes(spec.ratio) ? spec.ratio : '3:4'].join('｜');
+}
+function coverFromData(raw) {
+  const opts = Array.isArray(raw?.cover_texts) ? raw.cover_texts : [];
+  const p = parseCoverLine(opts[0] || '');
+  return {
+    title: p.title || raw?.title || '',
+    subtitle: p.subtitle || '',
+    template: COVER_TPL[raw?.cover_template] ? raw.cover_template : (COVER_TPL[p.template] ? p.template : 'bold'),
+    ratio: COVER_RATIOS.includes(raw?.cover_ratio) ? raw.cover_ratio : (COVER_RATIOS.includes(p.ratio) ? p.ratio : '3:4'),
+    options: opts
+  };
+}
+// 没手动选级别时，按纠偏内容自动判断该从哪一层改起
+function guessReviseLevel(msg) {
+  const s = String(msg || '');
+  if (/选题|题目|话题|主题|换个题|不该做这个|跑题|离题|换成.*那件事/.test(s)) return 'topic';
+  if (/说话|语气|口吻|口语|教学腔|书面|语气词|断句|措辞|念起来/.test(s)) return 'voice';
+  if (/方向|角度|切入点|立场|判断|别讲方法|换成生活感悟|骨架/.test(s)) return 'angle';
+  return 'angle';
+}
+function sentenceRowsHtml(script, scope) {
+  const lines = String(script || '').split('\n').map(s => s.trim()).filter(Boolean);
+  return lines.map((line, i) => `<div class="sentence-row" data-line="${i}">
+    <div class="sentence-txt">${esc(line)}</div>
+    <button class="linkbtn" data-action="edit-sentence" data-scope="${scope}" data-idx="${i}">改这句</button>
+  </div>`).join('') || '<div class="empty">暂无逐字稿</div>';
+}
+function coverStudioHtml(spec, scope) {
+  const tplBtns = Object.entries(window.CoverStudio.TEMPLATES)
+    .map(([k, l]) => `<button class="cover-opt ${spec.template === k ? 'active' : ''}" data-action="cover-tpl" data-scope="${scope}" data-id="${k}">${l}</button>`).join('');
+  const sizeBtns = Object.keys(window.CoverStudio.SIZES)
+    .map(k => `<button class="cover-opt ${spec.ratio === k ? 'active' : ''}" data-action="cover-size" data-scope="${scope}" data-id="${k}">${k}</button>`).join('');
+  const opts = spec.options.length > 1
+    ? `<div style="font-size:11px;color:var(--muted);margin-bottom:6px">备选封面（点一下套用）</div>
+       <div class="suggest-row">${spec.options.map((o, i) => `<button class="suggest" data-action="apply-cover-opt" data-scope="${scope}" data-id="${i}">方案 ${i + 1}</button>`).join('')}</div>`
+    : '';
+  return `<div class="cover-studio">
+    <div><div class="cover-preview-wrap"><canvas id="cover-canvas-${scope}"></canvas></div>
+      <div style="display:flex;gap:8px;margin-top:10px"><button class="btn primary sm" style="flex:1" data-action="download-cover" data-scope="${scope}">下载 PNG</button></div></div>
+    <div>${opts}
+      <div class="field"><label>封面主标题（点字直接改，不重跑 AI）</label><textarea id="cover-title-${scope}" rows="2">${esc(spec.title)}</textarea></div>
+      <div class="field" style="margin-top:10px"><label>副标题（可选）</label><input id="cover-subtitle-${scope}" value="${esc(spec.subtitle)}"></div>
+      <div style="margin-top:14px"><div style="font-size:11px;color:var(--muted);margin-bottom:6px">模板（AI 已选好，可换）</div><div class="cover-options">${tplBtns}</div></div>
+      <div><div style="font-size:11px;color:var(--muted);margin-bottom:6px">尺寸</div><div class="cover-options">${sizeBtns}</div></div>
+      <div class="form-actions"><button class="btn sm" data-action="save-cover-text" data-scope="${scope}">保存封面文字</button></div>
+    </div>
+  </div>`;
+}
+function drawCover(scope = 'pipeline', spec = null) {
+  const canvas = $(`#cover-canvas-${scope}`);
+  if (!canvas || !window.CoverStudio) return;
+  const s = spec || (scope === 'pipeline' ? state.cover : state.topicCover);
+  window.CoverStudio.render(canvas, s);
+}
+function getCoverSpec(scope) {
+  const prefix = `#cover-${scope}`;
+  const base = scope === 'pipeline' ? state.cover : state.topicCover;
+  return {
+    ...base,
+    title: $(prefix + '-title')?.value ?? base.title,
+    subtitle: $(prefix + '-subtitle')?.value ?? base.subtitle
+  };
+}
+
+function renderTopicLib() {
+  const topics = state.data.topics || [];
+  const hotlist = state.data.hotlist || { items: [] };
+  const skipped = (hotlist.items || []).filter(i => i.verdict === 'skipped');
+  const pending = topics.filter(t => t.status === 'pooled').length;
+  const used = topics.filter(t => t.status === 'used').length;
+  const ready = topics.filter(t => t.draft_status === 'ready').length;
+  const filters = [
+    ['all', '全部'], ['mother', '母体裂变'], ['dialogue', '对话选题'],
+    ['material', '生活素材'], ['hot', '热榜观察'], ['used', '已转创作']
+  ];
+  const list = topics.filter(t => state.topicFilter === 'all'
+    || (state.topicFilter === 'used' ? t.status === 'used' : t.source === state.topicFilter));
+  const rows = list.map(t => {
+    const chars = String(t.script || '').replace(/\s+/g, '').length;
+    const seconds = Math.round(chars / 4.7);
+    return `<div class="topic-card" data-action="open-topic" data-id="${t.id}" style="cursor:pointer">
+    <div class="topic-top"><div class="topic-title">${esc(t.title)}</div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap">
+        ${draftBadge(t)}
+        <span class="tag ${t.source === 'mother' ? 'green' : t.source === 'hot' ? 'amber' : 'purple'}">${esc(TOPIC_SOURCE_LABELS[t.source] || t.source)}</span>
+        ${t.confirmed ? '<span class="tag green">已确认</span>' : ''}
+        ${t.status === 'used' ? '<span class="tag blue">已转创作</span>' : ''}
+      </div></div>
+    ${t.evidence ? `<div class="topic-line"><b>真实落点</b>${esc(t.evidence)}</div>` : ''}
+    ${t.judgement ? `<div class="topic-line"><b>要逼出的判断</b>${esc(t.judgement)}</div>` : ''}
+    ${t.angle ? `<div class="topic-line"><b>创作方向</b>${esc(snippet(t.angle, 120))}</div>` : ''}
+    ${t.script ? `<div class="topic-line"><b>逐字稿</b>${esc(snippet(t.script, 140))}<span style="color:var(--muted)"> · ${chars} 字 / 约 ${seconds} 秒</span></div>` : ''}
+    ${t.draft_error ? `<div class="topic-line" style="color:var(--amber)"><b>生成失败</b>${esc(t.draft_error)}</div>` : ''}
+    <div class="topic-actions">
+      <button class="btn sm primary" data-action="open-topic" data-id="${t.id}">确认 / 纠偏这条</button>
+      ${t.status === 'used' ? `<button class="btn sm" data-action="open-project" data-id="${t.project_id}">继续创作</button>`
+        : `<button class="btn sm" data-action="start-topic" data-id="${t.id}">用这条开始创作 →</button>`}
+      <button class="btn sm" data-action="redraft-topic" data-id="${t.id}">重新生成</button>
+      <button class="btn sm danger" data-action="del-topic" data-id="${t.id}">删除</button>
+    </div>
+  </div>`;
+  }).join('') || `<div class="empty"><div class="big">❖</div><b>选题库还是空的</b>
+    点右上角「✦ AI 生成选题与成稿」，AI 会照你的档案、素材本与热榜主动筛出适合这个号的选题，并直接把创作方向和逐字稿一次写好。</div>`;
+
+  return `<div class="hero-strip">
+    <div class="hero-stat"><div class="k">选题库总数</div><div class="v">${num(topics.length)}</div><div class="s">AI 主动筛出 + 母体裂变</div></div>
+    <div class="hero-stat"><div class="k">成稿已就绪</div><div class="v">${num(ready)}</div><div class="s">点开即可看方向与逐字稿</div></div>
+    <div class="hero-stat"><div class="k">已转创作</div><div class="v">${num(used)}</div><div class="s">已挂进创作流水线</div></div>
+    <div class="hero-stat"><div class="k">主动没跟</div><div class="v">${num(skipped.length)}</div><div class="s">攒久了就是判断档案</div></div>
+  </div>
+  ${pending ? `<div class="issue"><b>还有 ${pending} 条选题在排队成稿</b><p>AI 正逐条补写创作方向与逐字稿，点「补齐全部成稿」可继续；不用手动出题。</p></div>` : ''}
+  <div class="card"><div class="card-head"><h2>选题库 · 每条自带完整成稿</h2><span class="tag purple">母体裂变 &gt; 对话与素材 &gt; 热榜</span></div>
+    <div class="sub-tabs">${filters.map(([k, l]) => `<button class="sub-tab ${state.topicFilter === k ? 'active' : ''}" data-action="topic-filter" data-id="${k}">${l}</button>`).join('')}</div>
+    ${rows}
+  </div>
+  <div class="card"><h3>素材里的一句话 · 选题入口</h3>
+    <p style="font-size:12px;color:var(--sub);margin:0 0 10px">把自己随手记的一句话直接变成选题，AI 会自动补上方向与逐字稿。</p>
+    ${(state.data.notes || []).slice(0, 4).map(n => `<div class="note-item"><div class="txt">${nl2br(n.text)}</div><button class="btn sm" data-action="use-note" data-id="${n.id}">拿去创作</button></div>`).join('') || '<div class="empty">先去「素材」记一句</div>'}
+  </div>`;
+}
+
+function renderHotlist() {
+  const hot = state.data.hotlist || {};
+  const items = hot.items || [];
+  const sources = hot.sources || [];
+  const batchAt = hot.fetchedAt || '';
+  const current = items.filter(i => !batchAt || i.batch_at === batchAt);
+  const skipped = items.filter(i => i.verdict === 'skipped');
+  const fitCount = current.filter(i => i.verdict === 'fit' || i.verdict === 'pooled').length;
+  const platformTabs = [['all', '全部'], ...sources.map(s => [s.id, `${s.name}${s.ok ? '' : '（暂不可用）'}`])];
+  const shown = state.hotPlatform === 'all' ? current : current.filter(i => i.platform === state.hotPlatform);
+  const tokenBar = hot.configured
+    ? `<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+        <span class="tag blue">ISAS 已连接 · ${hot.fetchedAt ? '更新于 ' + fmtTime(hot.fetchedAt) : '尚未拉取'}</span>
+        <button class="btn sm" data-action="refresh-hotlist">刷新热榜</button>
+        <button class="btn sm primary" data-action="screen-hotlist">AI 筛选选题</button>
+      </div>`
+    : `<div class="issue"><b>还差一步：配置热榜 Token</b><p>在 Cloudflare「变量和密钥」添加密钥 <b>ISAS_TOKEN</b>（起零数据 api.istero.com 的 Bearer Token），保存后重新部署，点「刷新热榜」即可。</p></div>`;
+  const cards = shown.map(i => {
+    const v = i.verdict || 'unscreened';
+    const cls = v === 'fit' || v === 'pooled' ? 'green' : v === 'skipped' ? 'amber' : '';
+    return `<div class="hot-item">
+      <div class="hot-top"><span class="hot-rank">${i.rank}</span>
+        <div class="hot-title">${esc(i.title)}</div>
+        <span class="tag ${cls}">${esc(HOT_VERDICT_LABELS[v] || v)}</span>
+      </div>
+      <div class="hot-meta">${esc(HOT_SOURCE_NAMES[i.platform] || i.platform)}${i.hot ? ' · 热度 ' + esc(i.hot) : ''}${i.tag ? ' · ' + esc(i.tag) : ''}${i.is_news ? ' · 资讯榜（传播案例）' : ''}</div>
+      ${i.evidence || i.judgement || i.path || i.reason ? `<div class="hot-analysis">
+        ${i.evidence ? `<div><b>真实落点</b>${esc(i.evidence)}</div>` : ''}
+        ${i.judgement ? `<div><b>逼出的判断</b>${esc(i.judgement)}</div>` : ''}
+        ${i.path ? `<div><b>结合路径</b>${esc(i.path)}</div>` : ''}
+        ${i.reason ? `<div><b>理由</b>${esc(i.reason)}</div>` : ''}
+      </div>` : ''}
+      <div class="topic-actions">
+        ${v !== 'pooled' ? `<button class="btn sm primary" data-action="hot-decision" data-id="${i.id}" data-decision="pool">入选题库</button>` : '<span class="tag green">已入选题库</span>'}
+        ${v !== 'reference' ? `<button class="btn sm" data-action="hot-decision" data-id="${i.id}" data-decision="reference">仅参考</button>` : ''}
+        ${v !== 'skipped' ? `<button class="btn sm" data-action="hot-decision" data-id="${i.id}" data-decision="skip">没跟</button>` : ''}
+      </div>
     </div>`;
+  }).join('') || `<div class="empty"><div class="big">⚡</div><b>${hot.configured ? '本批热榜还没有条目' : '热榜还没接上'}</b>${hot.configured ? '点「刷新热榜」拉取 ISAS 五家榜单。' : '配置 ISAS_TOKEN 后即可拉取并让 AI 逐条筛选。'}</div>`;
+
+  return `<div class="card"><div class="card-head"><h2>热榜观察区</h2>${tokenBar}</div>
+    <p style="font-size:12px;color:var(--sub);margin:0 0 12px">热榜不是选题，是<b>对照物</b>和<b>压力测试</b>：主线写「我为什么没跟 / 它靠什么」，生活线用它当公共入口再落回真实见闻，专业身份用它当课本对照的活体案例。腾讯、网易是泛新闻榜，主要当传播案例和标题机制样本。AI 筛选后你点确认，才进选题库。</p>
+    <div class="sub-tabs">${platformTabs.map(([k, l]) => `<button class="sub-tab ${state.hotPlatform === k ? 'active' : ''}" data-action="hot-platform" data-id="${k}">${esc(l)}</button>`).join('')}</div>
+    ${cards}
+  </div>
+  <div class="card"><div class="card-head"><h3>主动没跟记录（${skipped.length}）</h3><span class="tag amber">判断档案</span></div>
+    ${skipped.length ? skipped.map(i => `<div class="note-item"><div><div class="txt">${esc(i.title)}</div><div class="meta">${esc(HOT_SOURCE_NAMES[i.platform] || i.platform)}${i.reason ? ' · ' + esc(i.reason) : ''}</div></div></div>`).join('')
+      : '<div class="empty">还没有「没跟」记录。遇到不想蹭的热点点一下「没跟」，理由攒久了本身就是一期内容。</div>'}
+  </div>`;
+}
+
+function renderTopics() {
+  return `<div class="sub-tabs">
+    <button class="sub-tab ${state.topicsTab === 'pool' ? 'active' : ''}" data-action="topics-tab" data-id="pool">选题库</button>
+    <button class="sub-tab ${state.topicsTab === 'hot' ? 'active' : ''}" data-action="topics-tab" data-id="hot">热榜观察</button>
+  </div>` + (state.topicsTab === 'pool' ? renderTopicLib() : renderHotlist());
 }
 
 function renderTopActions() {
   const map = {
-    overview: '<button class="btn" data-action="add-content">＋ 新增定稿视频</button><button class="btn primary" data-action="fill">回填数据</button>',
+    overview: '<button class="btn" data-action="add-content">＋ 导入视频 / 文案</button><button class="btn primary" data-action="fill">回填后台数字</button>',
     analysis: '<button class="btn primary" data-action="fill">回填数据</button>',
     calendar: '<button class="btn primary" data-action="new-project">＋ 新建创作</button>',
+    topiclib: '<button class="btn" data-action="mother-topics">✦ 从母体裂变</button><button class="btn" data-action="auto-topics">✦ AI 生成选题与成稿</button><button class="btn primary" data-action="draft-pending">补齐全部成稿</button>',
+    hotlist: '<button class="btn" data-action="refresh-hotlist">刷新热榜</button><button class="btn primary" data-action="screen-hotlist">AI 筛选选题</button>',
     pipeline: '<button class="btn primary" data-action="new-project">＋ 新建创作</button>',
     archive: '<button class="btn primary" data-action="archive-tab" data-id="life">＋ 记一条素材</button>',
     settings: '',
     today: '<button class="btn primary" data-action="fill">回填数据</button>',
-    topics: '<button class="btn primary" data-action="new-project">＋ 新建创作</button>',
+    topics: state.topicsTab === 'hot'
+      ? '<button class="btn" data-action="refresh-hotlist">刷新热榜</button><button class="btn primary" data-action="screen-hotlist">AI 筛选选题</button>'
+      : '<button class="btn" data-action="auto-topics">✦ AI 生成选题与成稿</button><button class="btn primary" data-action="draft-pending">补齐全部成稿</button>',
     materials: '',
     mine: ''
   };
@@ -392,6 +655,7 @@ function render() {
   const root = $('#view-root');
   root.innerHTML = ({
     overview: renderOverview, analysis: renderAnalysis, calendar: renderCalendar,
+    topiclib: renderTopicLib, hotlist: renderHotlist,
     pipeline: renderPipeline, archive: renderArchive, settings: renderSettings,
     today: renderToday, topics: renderTopics, materials: renderMaterials, mine: renderMine
   }[state.view] || renderOverview)();
@@ -400,20 +664,78 @@ function render() {
 
 function openAddModal() {
   const options = state.data.platforms.map(p => `<option value="${p.id}">${esc(p.name)}</option>`).join('');
-  openModal(`<div class="panel-head"><h2>新增定稿视频</h2><button class="close-btn" data-close>×</button></div>
-    <div class="field"><label>标题</label><input id="new-title" placeholder="这条视频的标题"></div>
-    <div class="form-grid" style="margin-top:12px"><div class="field"><label>平台</label><select id="new-platform">${options}</select></div>
-    <div class="field"><label>发布时间（只填一次，之后回填自动沿用）</label><input id="new-publish" type="datetime-local" value="${toLocalInput()}"></div></div>
-    <div class="field" style="margin-top:12px"><label>备注（可选）</label><input id="new-note" placeholder="深度层数 / 对应选题"></div>
-    <div class="form-actions"><button class="btn" data-close>取消</button><button class="btn primary" id="save-new">保存</button></div>`);
+  openModal(`<div class="panel-head"><h2>导入定稿视频</h2><button class="close-btn" data-close>×</button></div>
+    <div class="import-hint">✓ 内置免登录直采：贴抖音 / B 站链接会自动带出标题、文案、标签与点赞/收藏/评论/分享，无需登录；拿不到时仍可把文案/逐字稿粘进第 ② 栏，AI 一样能逐句复盘。抖音详情接口不返回播放量（平台限制），播放量仍需从创作者后台回填。</div>
+    <div class="field"><label>① 视频分享链接 / 口令（整段粘贴即可）</label><textarea id="ing-url" rows="2" placeholder="把 App 里「分享 → 复制链接」整段粘进来"></textarea></div>
+    <div class="form-grid" style="margin-top:12px"><div class="field"><label>平台（贴链接会自动识别）</label><select id="ing-platform"><option value="">自动识别 / 手动选</option>${options}</select></div>
+    <div class="field"><label>发布时间（留空取解析结果或当前时间）</label><input id="ing-publish" type="datetime-local"></div></div>
+    <div class="field" style="margin-top:12px"><label>② 视频文案 / 逐字稿（AI 深度复盘会逐句对照数据）</label><textarea id="ing-transcript" rows="5" placeholder="视频里说了什么，一字不改贴进来；若解析服务带转写会自动填好"></textarea></div>
+    <div class="field" style="margin-top:12px"><label>标题（留空自动取）</label><input id="ing-title" placeholder="可留空"></div>
+    <div class="field" style="margin-top:12px"><label>备注（可选）</label><input id="ing-note" placeholder="深度层数 / 对应选题"></div>
+    <div class="form-actions"><button class="btn" data-close>取消</button><button class="btn primary" id="save-new">导入并自动复盘 →</button></div>`);
   $('#save-new').onclick = async () => {
-    const title = $('#new-title').value.trim();
-    if (!title) return toast('请填标题');
+    const el = $('#save-new'); el.disabled = true; const old = el.textContent; el.textContent = '导入中…';
+    const payload = {
+      url: $('#ing-url').value.trim(),
+      platform: $('#ing-platform').value,
+      transcript: $('#ing-transcript').value.trim(),
+      title: $('#ing-title').value.trim(),
+      note: $('#ing-note').value.trim(),
+      publish_at: $('#ing-publish').value ? new Date($('#ing-publish').value).toISOString() : null
+    };
     try {
-      await api('contents', { method: 'POST', body: JSON.stringify({ title, platform: $('#new-platform').value, publish_at: new Date($('#new-publish').value).toISOString(), note: $('#new-note').value }) });
-      closeModal(); await load(); toast('已保存，可以回填数据了');
+      const r = await api('ingest', { method: 'POST', body: JSON.stringify(payload) });
+      closeModal(); await load();
+      if (r.warning) toast(r.warning);
+      if (r.autoSnapshot || Object.keys(state.data.contents.find(c => c.id === r.content.id)?.latest_snapshot?.metrics || {}).length) {
+        runDeepDiagnose(r.content.id, false);
+      } else {
+        toast('已导入。回填后台数字后会自动做深度复盘，也可直接点「生成深度复盘」分析文案');
+      }
     } catch (e) { toast(e.message); }
+    finally { el.disabled = false; el.textContent = old; }
   };
+}
+
+function openContentDrawer(id) {
+  const c = (state.data.contents || []).find(x => x.id === id);
+  if (!c) return;
+  state.drawerContentId = id;
+  const platform = (state.data.platforms || []).find(p => p.id === c.platform);
+  const stats = c.public_stats || {};
+  const statText = Object.entries(stats).map(([k, v]) => `${k}: ${num(v)}`).join(' · ');
+  const body = `<div class="panel-head"><h2>${esc(c.title)}</h2><button class="close-btn" data-close>×</button></div>
+    <div style="font-size:12px;color:var(--sub);margin-bottom:12px">${esc(platform?.name || c.platform)} · 发布于 ${fmtTime(c.publish_at)}${c.author ? ' · ' + esc(c.author) : ''}</div>
+    ${c.cover_url ? `<img src="${esc(c.cover_url)}" alt="封面" style="width:100%;max-height:240px;object-fit:contain;border-radius:10px;margin-bottom:12px">` : ''}
+    ${c.video_url ? `<div style="margin-bottom:12px"><a class="btn sm" href="${esc(c.video_url)}" target="_blank" rel="noopener">↗ 打开原视频</a></div>` : ''}
+    ${statText ? `<div class="notes">解析到的公开数据：${esc(statText)}</div>` : ''}
+    <div class="report-section"><h5>视频文案 / 逐字稿（可改，保存后记入 AI）</h5>
+      <textarea id="content-transcript" rows="10" placeholder="把视频里说的话贴进来，AI 深度复盘会定位到具体句子">${esc(c.transcript || c.caption || '')}</textarea>
+      <div class="form-actions"><button class="btn sm primary" data-action="save-transcript" data-id="${c.id}">保存文案并深度复盘</button></div>
+    </div>
+    <div class="form-actions" style="flex-wrap:wrap">
+      ${c.video_url ? `<button class="btn sm" data-action="refresh-public" data-id="${c.id}">↻ 刷新公开数据</button>` : ''}
+      <button class="btn sm" data-action="fill" data-id="${c.id}">回填后台数字</button>
+      ${c.latest_report ? `<button class="btn sm primary" data-action="deep-diagnose" data-id="${c.id}">✦ AI 深度复盘</button>` : ''}
+      <button class="btn sm" data-close>关闭</button>
+    </div>`;
+  openDrawer(body);
+}
+
+async function runDeepDiagnose(id, quiet = false) {
+  try {
+    const r = await api(`contents/${id}/deep-diagnose`, { method: 'POST', body: JSON.stringify({}) });
+    await load();
+    if (!quiet) toast('AI 深度复盘已生成');
+    if (state.drawerContentId === id) {
+      const c = (state.data.contents || []).find(x => x.id === id);
+      if (c?.latest_report) openDrawer(`<div class="panel-head"><h2>诊断报告 · ${esc(c.title)}</h2><button class="close-btn" data-close>×</button></div>${reportHtml(c.latest_report, id)}`);
+    }
+    return r.deep;
+  } catch (e) {
+    if (!quiet) toast(e.message);
+    return null;
+  }
 }
 
 function openNewProjectModal(prefill = '') {
@@ -452,7 +774,7 @@ function openFillModal(contentId) {
   const content = contents.find(c => c.id === contentId) || contents[0];
   if (!content) {
     openModal(`<div class="panel-head"><h2>回填数据</h2><button class="close-btn" data-close>×</button></div>
-      <div class="empty"><b>还没有定稿视频</b>先新增一条定稿视频，再回来填数字。<div style="margin-top:12px"><button class="btn primary" id="fill-add-content">＋ 新增定稿视频</button></div></div>`);
+      <div class="empty"><b>还没有定稿视频</b>先导入一条视频，再回来填数字。<div style="margin-top:12px"><button class="btn primary" id="fill-add-content">＋ 导入视频 / 文案</button></div></div>`);
     $('#fill-add-content').onclick = () => { closeModal(); openAddModal(); };
     return;
   }
@@ -469,7 +791,10 @@ function openFillModal(contentId) {
     try {
       const r = await api(`contents/${content.id}/snapshots`, { method: 'POST', body: JSON.stringify({ metrics }) });
       closeModal(); await load();
-      openDrawer(`<div class="panel-head"><h2>诊断报告</h2><button class="close-btn" data-close>×</button></div>${reportHtml(r.report)}`);
+      state.drawerContentId = content.id;
+      openDrawer(`<div class="panel-head"><h2>诊断报告 · ${esc(content.title)}</h2><button class="close-btn" data-close>×</button></div>${reportHtml(r.report, content.id)}`);
+      toast('规则诊断已生成，AI 正在做深度复盘…');
+      await runDeepDiagnose(content.id, true);
     } catch (e) { toast(e.message); }
   };
 }
@@ -499,6 +824,151 @@ async function sendToAI(message, stage = state.pipelineStage) {
   finally { if (btn) { btn.disabled = false; btn.textContent = '发送并生成 →'; } }
 }
 
+function openAddTopicModal() {
+  openModal(`<div class="panel-head"><h2>手动加选题</h2><button class="close-btn" data-close>×</button></div>
+    <div class="field"><label>选题（一句话）</label><input id="at-title" placeholder="比如：我为什么没跟今天的热榜"></div>
+    <div class="field" style="margin-top:12px"><label>来源</label><select id="at-source">
+      <option value="dialogue">与 AI 对话</option><option value="material">生活素材</option>
+      <option value="mother">母体裂变</option><option value="hot">热榜观察</option></select></div>
+    <div class="field" style="margin-top:12px"><label>真实落点（可选，哪条经历或素材撑得住）</label><input id="at-evidence" placeholder="没有就留空，写稿时按判据处理"></div>
+    <div class="field" style="margin-top:12px"><label>要逼出的判断（可选）</label><input id="at-judgement" placeholder="一句别人说不出来的话"></div>
+    <div class="form-actions"><button class="btn" data-close>取消</button><button class="btn primary" id="at-save">加入选题库</button></div>`);
+  $('#at-save').onclick = async () => {
+    const title = $('#at-title').value.trim();
+    if (!title) return toast('先写一句选题');
+    try {
+      await api('topics', { method: 'POST', body: JSON.stringify({
+        title, source: $('#at-source').value, evidence: $('#at-evidence').value.trim(), judgement: $('#at-judgement').value.trim()
+      }) });
+      closeModal(); await load(); toast('已进选题库');
+    } catch (e) { toast(e.message); }
+  };
+}
+
+function openTopicDrawer(id, resetCover = false) {
+  const t = (state.data.topics || []).find(x => x.id === id);
+  if (!t) return;
+  const chars = String(t.script || '').replace(/\s+/g, '').length;
+  const cover = coverFromData(t);
+  if (resetCover || !state.topicCover || state.topicCover._tid !== id) {
+    state.topicCover = { ...cover, _tid: id };
+  }
+  const chats = (state.data.topicChats?.[id] || []).slice(-6);
+  const prefs = state.data.preferences || [];
+  const editField = state.topicEditing?.tid === id ? state.topicEditing.field : '';
+  const levelBtns = Object.entries(REVISE_LEVELS).map(([k, v]) =>
+    `<button class="revise-lvl ${state.reviseLevel === k ? 'active' : ''}" data-action="revise-level" data-id="${k}" title="${esc(v.desc)}">${v.label}</button>`).join('');
+
+  const titleBlock = editField === 'title'
+    ? `<div class="inline-editor">
+        <div class="field"><label>选题</label><input id="te-title" value="${esc(t.title)}"></div>
+        <div class="field" style="margin-top:8px"><label>真实落点</label><input id="te-evidence" value="${esc(t.evidence || '')}"></div>
+        <div class="field" style="margin-top:8px"><label>要逼出的判断</label><input id="te-judgement" value="${esc(t.judgement || '')}"></div>
+        <div class="form-actions"><button class="btn sm" data-action="topic-cancel-edit">取消</button><button class="btn primary sm" data-action="topic-save-text" data-field="title">保存选题</button></div>
+      </div>`
+    : `<div class="topic-line"><b>选题</b>${esc(t.title)} <button class="linkbtn" data-action="topic-edit-text" data-field="title">改文字</button></div>
+       ${t.evidence ? `<div class="topic-line"><b>真实落点</b>${esc(t.evidence)}</div>` : ''}
+       ${t.judgement ? `<div class="topic-line"><b>要逼出的判断</b>${esc(t.judgement)}</div>` : ''}`;
+
+  const angleBlock = editField === 'angle'
+    ? `<div class="inline-editor"><textarea id="te-angle" rows="6">${esc(t.angle || '')}</textarea>
+        <div class="form-actions"><button class="btn sm" data-action="topic-cancel-edit">取消</button><button class="btn primary sm" data-action="topic-save-text" data-field="angle">保存方向</button></div></div>`
+    : `<div class="artifact compact">${nl2br(t.angle || '（未生成）')}</div>
+       <div style="margin-top:6px;text-align:right"><button class="linkbtn" data-action="topic-edit-text" data-field="angle">改文字</button></div>`;
+
+  const ready = t.draft_status === 'ready';
+  const body = ready ? `
+    <div class="confirm-section">
+      <div class="section-head"><h5>① 选题 · 源头</h5>
+        <button class="btn sm" data-action="revise-level" data-id="topic" data-focus="1">对话调选题 → 全链路重算</button></div>
+      ${titleBlock}
+    </div>
+    <div class="confirm-section">
+      <div class="section-head"><h5>② 创作方向</h5>
+        <button class="btn sm" data-action="revise-level" data-id="angle" data-focus="1">对话调方向 → 下游重算</button></div>
+      ${angleBlock}
+    </div>
+    <div class="confirm-section">
+      <div class="section-head"><h5>③ 逐字稿 <span class="muted-inline">${chars} 字 · 约 ${Math.round(chars / 4.7)} 秒</span></h5>
+        <button class="btn sm" data-action="revise-level" data-id="voice" data-focus="1">对话调说话方式 → 只重算稿</button></div>
+      <div class="hint-strip">哪一句不满意，点那句「改这句」保存即可，只改这一句并让 AI 记住这个改法。</div>
+      <div class="sentence-list">${sentenceRowsHtml(t.script, 'topic')}</div>
+    </div>
+    ${t.review ? `<div class="confirm-section"><div class="section-head"><h5>④ 审稿（只判不改）</h5></div><div class="artifact compact">${nl2br(t.review)}</div></div>` : ''}
+    <div class="confirm-section">
+      <div class="section-head"><h5>⑤ 封面设计</h5><span class="muted-inline">样式 AI 已配好，点字直接改，不重跑 AI</span></div>
+      ${coverStudioHtml(state.topicCover, 'topic')}
+    </div>
+    <div class="revise-box">
+      <div class="revise-head"><b>✦ 对话纠偏源头</b><span>${state.reviseLevelManual ? '手动指定：' : '按内容自动判断 · '}${esc(REVISE_LEVELS[state.reviseLevel].chain)}</span></div>
+      <div class="revise-levels">${levelBtns}</div>
+      <div class="hint-strip">${esc(REVISE_LEVELS[state.reviseLevel].desc)}。纠偏会自动记住，之后 AI 出题与写稿不再重复这个偏差。</div>
+      <textarea id="revise-input" rows="2" placeholder="比如：这个角度太像教程了，换成随拍里我真实遇到的那件事"></textarea>
+      <div class="form-actions"><button class="btn primary sm" data-action="revise-send" data-id="${id}">发送并只重算受影响部分 →</button></div>
+    </div>
+    ${chats.length ? `<div class="confirm-section"><div class="section-head"><h5>这条的纠偏记录</h5></div>
+      <div class="chat-log compact">${chats.map(c => `<div class="msg ${c.role}"><div class="who">${c.role === 'user' ? '我' : 'AI'}</div>${nl2br(c.content)}</div>`).join('')}</div></div>` : ''}
+  ` : `<div class="issue"><b>${t.draft_status === 'failed' ? '这条成稿没成功' : 'AI 正在写这条的完整方向与逐字稿'}</b>
+      <p>${esc(t.draft_error || '不用你出题，稍等片刻或点下方「重新生成」即可。')}</p></div>`;
+
+  openDrawer(`<div class="panel-head"><h2>${esc(t.title)}</h2><button class="close-btn" data-close>×</button></div>
+    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px">
+      ${draftBadge(t)}<span class="tag purple">${esc(TOPIC_SOURCE_LABELS[t.source] || t.source)}</span>
+      ${t.confirmed ? '<span class="tag green">已确认</span>' : ''}
+      ${t.status === 'used' ? '<span class="tag blue">已转创作</span>' : ''}
+      ${prefs.length ? `<span class="tag">已学纠偏 ${prefs.length} 条</span>` : ''}
+      ${ready ? `<button class="btn sm ${t.confirmed ? '' : 'primary'}" data-action="confirm-topic" data-id="${id}">${t.confirmed ? '已确认 ✓' : '✓ 确认这条'}</button>` : ''}
+    </div>
+    ${t.note ? `<div class="topic-line"><b>备注</b>${esc(t.note)}</div>` : ''}
+    ${body}
+    <div class="form-actions" style="flex-wrap:wrap">
+      ${t.status === 'used' ? `<button class="btn primary" data-action="open-project" data-id="${t.project_id}">继续跟 AI 改这条</button>`
+        : `<button class="btn primary" data-action="start-topic" data-id="${id}">用这条开始创作 →</button>`}
+      <button class="btn" data-action="redraft-topic" data-id="${id}">整条重新生成</button>
+      <button class="btn" data-close>关闭</button>
+    </div>`);
+  if (ready) drawCover('topic', state.topicCover);
+}
+
+async function finishDrafts(silent = false) {
+  if (draftLoopRunning) return;
+  draftLoopRunning = true;
+  try {
+    for (let round = 0; round < 8; round++) {
+      try {
+        const r = await api('topics/draft-batch', { method: 'POST', body: JSON.stringify({}) });
+        await load();
+        if (!r.remaining) {
+          if (!silent && r.done) toast(`已补齐 ${r.done} 条选题的完整成稿`);
+          return;
+        }
+      } catch (e) { if (!silent) toast(e.message); return; }
+    }
+    if (!silent) toast('还有选题在排队，稍后再点「补齐全部成稿」');
+  } finally { draftLoopRunning = false; }
+}
+
+function openHotDecisionModal(id, decision) {
+  const item = (state.data.hotlist?.items || []).find(x => x.id === id);
+  if (!item) return;
+  const label = decision === 'pool' ? '入选题库' : decision === 'skip' ? '记一条「没跟」' : '标为仅参考';
+  const hint = decision === 'pool' ? '这条会带着上面的真实落点与判断进选题库，确认后才开写。'
+    : decision === 'skip' ? '写下为什么主动没碰，攒久了就是你的判断档案。'
+    : '当传播案例或标题机制样本留着，不进正式选题。';
+  openModal(`<div class="panel-head"><h2>${label}</h2><button class="close-btn" data-close>×</button></div>
+    <div style="font-size:13px;margin-bottom:8px"><b>${esc(item.title)}</b></div>
+    <p style="font-size:12px;color:var(--sub);margin:0 0 14px">${hint}</p>
+    <div class="field"><label>${decision === 'skip' ? '为什么没跟（可选，建议写一句）' : '补充说明（可选）'}</label>
+      <textarea id="hd-reason" rows="2" placeholder="${decision === 'skip' ? '比如：没有真实落点，硬蹭会变成通稿' : ''}"></textarea></div>
+    <div class="form-actions"><button class="btn" data-close>取消</button><button class="btn primary" id="hd-save">确认</button></div>`);
+  $('#hd-save').onclick = async () => {
+    try {
+      await api('hotlist/decision', { method: 'POST', body: JSON.stringify({ id, action: decision, reason: $('#hd-reason').value.trim() }) });
+      closeModal(); await load(); toast(decision === 'pool' ? '已入选题库，可去「选题库」开始创作' : '已记录');
+    } catch (e) { toast(e.message); }
+  };
+}
+
 document.addEventListener('click', async (e) => {
   const close = e.target.closest('[data-close]');
   if (close) { closeModal(); closeDrawer(); return; }
@@ -512,11 +982,58 @@ document.addEventListener('click', async (e) => {
   }
   const action = el.dataset.action, id = el.dataset.id;
   if (action === 'add-content') openAddModal();
-  else if (action === 'fill') openFillModal();
+  else if (action === 'fill') { closeDrawer(); openFillModal(id); }
   else if (action === 'fill-platform') {
     const first = state.data.contents.find(c => c.platform === id) || state.data.contents[0];
     openFillModal(first?.id);
   } else if (action === 'detail') await openDetail(id);
+  else if (action === 'content-detail') openContentDrawer(id);
+  else if (action === 'deep-diagnose') {
+    el.disabled = true; const old = el.textContent; el.textContent = 'AI 复盘中…';
+    await runDeepDiagnose(id, false);
+    el.disabled = false; el.textContent = old;
+  }
+  else if (action === 'refresh-public') {
+    el.disabled = true; const old = el.textContent; el.textContent = '抓取中…';
+    try {
+      const r = await api(`contents/${id}/refresh-public`, { method: 'POST', body: JSON.stringify({}) });
+      await load();
+      openContentDrawer(id);
+      toast(r.autoSnapshot ? '已刷新公开数据并生成新快照' : '已刷新公开数据（未新增指标快照）');
+      if (r.autoSnapshot) runDeepDiagnose(id, true);
+    } catch (err) {
+      toast(err.message);
+      await load(); openContentDrawer(id);
+    } finally { el.disabled = false; el.textContent = old; }
+  }
+  else if (action === 'save-prevent') {
+    const c = state.data.contents.find(x => x.id === id);
+    const fix = c?.latest_report?.deep?.fixes?.[Number(el.dataset.index || 0)];
+    if (!fix?.prevent) return toast('这条没有可沉淀的预防规则');
+    try {
+      await api('preferences', { method: 'POST', body: JSON.stringify({ scope: fix.scope || 'voice', rule: fix.prevent, origin: `深度复盘 · ${c.title}` }) });
+      await load(); toast('已记入 AI 记忆，下次写稿前会自动检查');
+    } catch (err) { toast(err.message); }
+  }
+  else if (action === 'mother-split') {
+    el.disabled = true; const old = el.textContent; el.textContent = '母体裁变与成稿中…';
+    try {
+      const r = await api(`contents/${id}/mother-split`, { method: 'POST', body: JSON.stringify({}) });
+      await load();
+      toast(`已裂变 ${r.created.length} 条选题入选题库，${r.done} 条成稿已完成`);
+    } catch (err) { toast(err.message); }
+    finally { el.disabled = false; el.textContent = old; }
+  }
+  else if (action === 'save-transcript') {
+    const text = $('#content-transcript')?.value.trim();
+    try {
+      await api('contents/' + id, { method: 'PATCH', body: JSON.stringify({ transcript: text }) });
+      await load(); openContentDrawer(id);
+      toast('文案已保存，开始 AI 深度复盘');
+      await runDeepDiagnose(id, true);
+      if (state.drawerContentId === id) openContentDrawer(id);
+    } catch (err) { toast(err.message); }
+  }
   else if (action === 'archive-tab') { state.archiveTab = id; state.view = 'archive'; render(); }
   else if (action === 'save-note') {
     const text = $('#quick-note-text')?.value.trim();
@@ -528,7 +1045,15 @@ document.addEventListener('click', async (e) => {
   } else if (action === 'del-note') { await api('notes/' + id, { method: 'DELETE' }); await load(); toast('已删除'); }
   else if (action === 'use-note') {
     const n = state.data.notes.find(x => x.id === id);
-    if (n) openNewProjectModal(n.text.slice(0, 40));
+    if (!n) return;
+    try {
+      const r = await api('topics', { method: 'POST', body: JSON.stringify({
+        title: n.text.slice(0, 60), source: n.kind === 'fact' ? 'material' : 'material',
+        evidence: n.kind === 'fact' ? n.text : '', judgement: n.kind === 'idea' ? n.text : ''
+      }) });
+      await load(); toast('已进选题库，AI 正在补写方向与逐字稿');
+      await finishDrafts(true); openTopicDrawer(r.id);
+    } catch (err) { toast(err.message); }
   } else if (action === 'new-project') openNewProjectModal();
   else if (action === 'open-project') { state.pipelineProjectId = id; state.pipelineStage = currentProject()?.stage || 'topic'; state.cover = { title: '', subtitle: '', template: 'bold', ratio: '3:4' }; state.view = 'pipeline'; render(); }
   else if (action === 'del-project') { if (confirm('删除这个项目及全部对话与版本？')) { await api('projects/' + id, { method: 'DELETE' }); state.pipelineProjectId = null; await load(); toast('已删除'); } }
@@ -552,26 +1077,43 @@ document.addEventListener('click', async (e) => {
       closeModal(); await load(); toast('已恢复该版本');
     });
   } else if (action === 'cover-tpl' || action === 'cover-size') {
-    if (action === 'cover-tpl') state.cover.template = id; else state.cover.ratio = id;
-    state.cover.title = $('#cover-title')?.value ?? state.cover.title;
-    state.cover.subtitle = $('#cover-subtitle')?.value ?? state.cover.subtitle;
-    render();
+    const scope = el.dataset.scope || 'pipeline';
+    const target = scope === 'pipeline' ? state.cover : state.topicCover;
+    if (action === 'cover-tpl') target.template = id; else target.ratio = id;
+    Object.assign(target, getCoverSpec(scope));
+    if (scope === 'pipeline') render(); else openTopicDrawer(target._tid);
   } else if (action === 'download-cover') {
-    state.cover.title = $('#cover-title')?.value || state.cover.title;
-    state.cover.subtitle = $('#cover-subtitle')?.value || state.cover.subtitle;
-    drawCover(); window.CoverStudio.download($('#cover-canvas'), '封面-' + state.cover.ratio.replace(':', 'x') + '.png');
+    const scope = el.dataset.scope || 'pipeline';
+    const spec = getCoverSpec(scope);
+    drawCover(scope, spec);
+    window.CoverStudio.download($(`#cover-canvas-${scope}`), '封面-' + spec.ratio.replace(':', 'x') + '.png');
   } else if (action === 'save-cover-text') {
-    const p = currentProject();
-    state.cover.title = $('#cover-title')?.value || '';
-    state.cover.subtitle = $('#cover-subtitle')?.value || '';
-    await api('projects/' + p.id, { method: 'PATCH', body: JSON.stringify({ cover_texts: [state.cover.title + (state.cover.subtitle ? '\n副标题：' + state.cover.subtitle : '')], cover_template: state.cover.template, cover_ratio: state.cover.ratio }) });
-    await load(); toast('封面文字已保存');
+    const scope = el.dataset.scope || 'pipeline';
+    const spec = getCoverSpec(scope);
+    const line = coverLine(spec);
+    if (scope === 'pipeline') {
+      const p = currentProject();
+      const before = coverFromData(p).title;
+      await api('projects/' + p.id, { method: 'PATCH', body: JSON.stringify({ cover_texts: [line], cover_template: spec.template, cover_ratio: spec.ratio }) });
+      if (spec.title !== before) await api('preferences', { method: 'POST', body: JSON.stringify({ scope: 'cover', rule: `封面文字用「${spec.title}」这类写法${before ? `，不要「${before}」` : ''}` }) });
+      await load(); toast('封面文字已保存，AI 已记住这个改法');
+    } else {
+      const tid = state.topicCover._tid;
+      const t = (state.data.topics || []).find(x => x.id === tid);
+      const before = coverFromData(t).title;
+      await api('topics/' + tid, { method: 'PATCH', body: JSON.stringify({
+        cover_texts: [line, ...(state.topicCover.options || []).slice(1)],
+        cover_template: spec.template, cover_ratio: spec.ratio,
+        coverPatch: { before, after: spec.title }
+      }) });
+      await load(); openTopicDrawer(tid, true); toast('封面文字已保存，不重跑 AI');
+    }
   } else if (action === 'apply-cover-opt') {
-    const p = currentProject(), opts = p.cover_texts || [];
-    const lines = String(opts[Number(id)] || '').split('\n').map(s => s.trim()).filter(Boolean);
-    state.cover.title = lines.find(s => /主标题|封面一句|标题[：:]/.test(s))?.replace(/^.*[：:]/, '') || lines[0] || '';
-    state.cover.subtitle = lines.find(s => /副标题[：:]/.test(s))?.replace(/^.*[：:]/, '') || '';
-    render();
+    const scope = el.dataset.scope || 'pipeline';
+    const target = scope === 'pipeline' ? state.cover : state.topicCover;
+    const opts = target.options || [];
+    Object.assign(target, parseCoverLine(opts[Number(id)] || ''));
+    if (scope === 'pipeline') render(); else openTopicDrawer(target._tid);
   } else if (action === 'save-config') {
     await api('settings', { method: 'PUT', body: JSON.stringify({ diagnose_config: { minBaselineSamples: Number($('#cfg-min').value), motherCompletionMultiplier: Number($('#cfg-mother').value), bounce2sHighPct: Number($('#cfg-bounce').value), finish5sLowPct: Number($('#cfg-finish').value) } }) });
     await load(); toast('诊断口径已保存');
@@ -585,6 +1127,141 @@ document.addEventListener('click', async (e) => {
     await load(); toast('档案已保存，下次生成即生效');
   } else if (action === 'reset-criteria') {
     await api('profile/reset', { method: 'POST' }); await load(); toast('已恢复内置判据');
+  } else if (action === 'topics-tab') { state.topicsTab = id; render(); }
+  else if (action === 'topic-filter') { state.topicFilter = id; render(); }
+  else if (action === 'hot-platform') { state.hotPlatform = id; render(); }
+  else if (action === 'add-topic') openAddTopicModal();
+  else if (action === 'open-topic') openTopicDrawer(id);
+  else if (action === 'confirm-topic') {
+    await api(`topics/${id}`, { method: 'PATCH', body: JSON.stringify({ confirmed: 1 }) });
+    await load(); openTopicDrawer(id); toast('已确认，可转创作或继续纠偏');
+  }
+  else if (action === 'topic-edit-text') {
+    state.topicEditing = { tid: state.topicCover?._tid, field: el.dataset.field };
+    openTopicDrawer(state.topicEditing.tid);
+  }
+  else if (action === 'topic-cancel-edit') {
+    state.topicEditing = null; openTopicDrawer(state.topicCover?._tid);
+  }
+  else if (action === 'topic-save-text') {
+    const tid = state.topicCover?._tid, field = el.dataset.field;
+    const patch = field === 'title'
+      ? { title: $('#te-title')?.value.trim(), evidence: $('#te-evidence')?.value.trim(), judgement: $('#te-judgement')?.value.trim() }
+      : { angle: $('#te-angle')?.value.trim() };
+    if (!Object.values(patch).some(Boolean)) return toast('内容不能为空');
+    state.topicEditing = null;
+    await api(`topics/${tid}`, { method: 'PATCH', body: JSON.stringify(patch) });
+    await load(); openTopicDrawer(tid); toast('已保存，未重跑下游');
+  }
+  else if (action === 'edit-sentence') {
+    const scope = el.dataset.scope || 'topic';
+    const row = el.closest('.sentence-row');
+    const original = row.querySelector('.sentence-txt')?.textContent || '';
+    state.editingSentence = { scope, original, tid: scope === 'topic' ? state.topicCover?._tid : null };
+    row.innerHTML = `<textarea class="sentence-input" rows="3">${esc(original)}</textarea>
+      <div class="form-actions" style="margin-top:6px">
+        <button class="btn sm" data-action="cancel-sentence">取消</button>
+        <button class="btn primary sm" data-action="save-sentence">保存这一句</button>
+      </div>`;
+    row.querySelector('textarea')?.focus();
+  }
+  else if (action === 'cancel-sentence') {
+    const scope = state.editingSentence?.scope || 'topic';
+    if (scope === 'topic') openTopicDrawer(state.editingSentence?.tid); else render();
+  }
+  else if (action === 'save-sentence') {
+    const ed = state.editingSentence;
+    if (!ed) return;
+    const replacement = el.closest('.sentence-row')?.querySelector('textarea')?.value.trim();
+    if (!replacement) return toast('改后内容不能为空');
+    if (replacement === ed.original) return toast('没有改动');
+    if (ed.scope === 'topic') {
+      await api(`topics/${ed.tid}`, { method: 'PATCH', body: JSON.stringify({ scriptPatch: { original: ed.original, replacement } }) });
+      await load(); openTopicDrawer(ed.tid); toast('只改了这一句，AI 已记住这个改法');
+    } else {
+      const p = currentProject();
+      const next = String(p.script || '').replace(ed.original, replacement);
+      await api(`projects/${p.id}`, { method: 'PATCH', body: JSON.stringify({ script: next }) });
+      await api('preferences', { method: 'POST', body: JSON.stringify({ scope: 'sentence', rule: ed.original, replacement }) });
+      await load(); render(); toast('只改了这一句，AI 已记住这个改法');
+    }
+    state.editingSentence = null;
+  }
+  else if (action === 'revise-level') {
+    const tid = state.topicCover?._tid;
+    state.reviseLevel = id || 'angle';
+    state.reviseLevelManual = true;
+    const draftText = $('#revise-input')?.value || '';
+    openTopicDrawer(tid);
+    if (el.dataset.focus) { $('#revise-input').value = draftText; $('#revise-input').focus(); }
+  }
+  else if (action === 'revise-send') {
+    const tid = id || state.topicCover?._tid;
+    const message = $('#revise-input')?.value.trim();
+    if (!message) return toast('说说哪里不对、想怎么改');
+    const level = state.reviseLevelManual ? state.reviseLevel : guessReviseLevel(message);
+    state.reviseLevel = level;
+    el.disabled = true; const old = el.textContent; el.textContent = 'AI 从源头重算中…';
+    try {
+      const r = await api(`topics/${tid}/revise`, { method: 'POST', body: JSON.stringify({ level, message }) });
+      await load(); openTopicDrawer(tid, true);
+      toast(`从「${REVISE_LEVELS[level].label}」改起：${r.recomputed.join(' → ')}${r.summary ? '｜' + r.summary : ''}`);
+    } catch (err) { toast(err.message); }
+    finally { el.disabled = false; el.textContent = old; }
+  }
+  else if (action === 'add-pref') {
+    const rule = $('#pref-rule')?.value.trim();
+    if (!rule) return toast('先写一条规则');
+    await api('preferences', { method: 'POST', body: JSON.stringify({ scope: $('#pref-scope')?.value || 'voice', rule }) });
+    await load(); toast('已记住，下次 AI 自动遵守');
+  }
+  else if (action === 'del-pref') {
+    await api('preferences/' + id, { method: 'DELETE' }); await load(); toast('已删除这条记忆');
+  }
+  else if (action === 'redraft-topic') {
+    el.disabled = true; const old = el.textContent; el.textContent = 'AI 写作中…';
+    try {
+      await api(`topics/${id}/draft`, { method: 'POST', body: JSON.stringify({}) });
+      await load(); openTopicDrawer(id, true); toast('已重新生成方向与逐字稿');
+    } catch (err) { toast(err.message); }
+    finally { el.disabled = false; el.textContent = old; }
+  } else if (action === 'auto-topics' || action === 'draft-pending') {
+    el.disabled = true; const old = el.textContent; el.textContent = action === 'auto-topics' ? 'AI 筛题中…' : '补齐成稿中…';
+    try {
+      if (action === 'auto-topics') {
+        const r = await api('topics/auto', { method: 'POST', body: JSON.stringify({}) });
+        await load(); toast(`已筛出 ${r.created} 条适合账号的选题，正在补写完整成稿`);
+        await finishDrafts(true);
+      } else await finishDrafts();
+    } catch (err) { toast(err.message); }
+    finally { el.disabled = false; el.textContent = old; }
+  } else if (action === 'hot-decision') openHotDecisionModal(id, el.dataset.decision);
+  else if (action === 'del-topic') { await api('topics/' + id, { method: 'DELETE' }); await load(); toast('已从选题库删除'); }
+  else if (action === 'start-topic') {
+    try {
+      const r = await api(`topics/${id}/start`, { method: 'POST' });
+      state.pipelineProjectId = r.projectId; state.pipelineStage = r.stage || 'script';
+      state.cover = { title: '', subtitle: '', template: 'bold', ratio: '3:4' };
+      await load(); state.view = 'pipeline'; render();
+      toast(r.prefilled ? '方向与逐字稿已预填，直接念一遍或继续改' : '已进创作流水线');
+    } catch (err) { toast(err.message); }
+  } else if (action === 'refresh-hotlist' || action === 'screen-hotlist' || action === 'mother-topics') {
+    const busy = action === 'refresh-hotlist' ? '拉取中…' : action === 'screen-hotlist' ? 'AI 筛选中…' : '裂变中…';
+    el.disabled = true; const old = el.textContent; el.textContent = busy;
+    try {
+      if (action === 'refresh-hotlist') {
+        await api('hotlist?refresh=1'); await load(); toast('热榜已更新');
+      } else if (action === 'screen-hotlist') {
+        const r = await api('hotlist/screen', { method: 'POST', body: JSON.stringify({}) });
+        await load(); toast(`筛选 ${r.screened} 条，自动入选题库 ${r.added} 条${r.remaining ? `；还剩 ${r.remaining} 条待筛` : ''}`);
+        await finishDrafts(true);
+      } else {
+        const r = await api('topics/mother', { method: 'POST', body: JSON.stringify({}) });
+        await load(); toast(`已从母体裂变出 ${r.created.length} 个选题，正在补写完整成稿`);
+        await finishDrafts(true);
+      }
+    } catch (err) { toast(err.message); }
+    finally { el.disabled = false; el.textContent = old; }
   }
 });
 
@@ -593,15 +1270,20 @@ document.addEventListener('change', (e) => {
   if (e.target.id === 'project-select') { state.pipelineProjectId = e.target.value; const p = currentProject(); state.pipelineStage = p?.stage || 'topic'; state.cover = { title: '', subtitle: '', template: 'bold', ratio: '3:4' }; render(); }
 });
 document.addEventListener('input', (e) => {
-  if (e.target.id === 'cover-title' || e.target.id === 'cover-subtitle') {
-    state.cover.title = $('#cover-title')?.value || '';
-    state.cover.subtitle = $('#cover-subtitle')?.value || '';
-    drawCover();
+  if (e.target.id === 'cover-title-pipeline' || e.target.id === 'cover-subtitle-pipeline') {
+    state.cover.title = $('#cover-title-pipeline')?.value || '';
+    state.cover.subtitle = $('#cover-subtitle-pipeline')?.value || '';
+    drawCover('pipeline', state.cover);
+  } else if (e.target.id === 'cover-title-topic' || e.target.id === 'cover-subtitle-topic') {
+    state.topicCover.title = $('#cover-title-topic')?.value || '';
+    state.topicCover.subtitle = $('#cover-subtitle-topic')?.value || '';
+    drawCover('topic', state.topicCover);
   }
 });
 document.addEventListener('keydown', (e) => {
   if (e.target.id === 'access-input' && e.key === 'Enter') $('#access-submit').click();
   if (e.target.id === 'chat-input' && e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); $('[data-action="send-ai"]')?.click(); }
+  if (e.target.id === 'revise-input' && e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); $('[data-action="revise-send"]')?.click(); }
 });
 
 $('#access-submit').onclick = async () => {
