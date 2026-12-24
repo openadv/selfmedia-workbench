@@ -347,6 +347,10 @@ document.addEventListener('click', async (e) => {
   } catch (err) { toast(err.message); }
 });
 
+$('#access-input').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') $('#access-submit').click();
+});
+
 $('#access-submit').onclick = async () => {
   const code = $('#access-input').value.trim();
   if (!code) return;
