@@ -10,11 +10,13 @@
 <body>
   <div id="access-gate" class="gate hidden">
     <div class="gate-card">
-      <h2>输入访问口令</h2>
-      <p>这个工作台不公开，请输入你在 Cloudflare 设置的访问口令。</p>
-      <input id="access-input" type="password" placeholder="访问口令" autocomplete="off">
-      <button id="access-submit" class="btn primary">进入</button>
+      <div class="gate-brand"><span class="brand-mark">📺</span><div><strong>自媒体工作台</strong><small>私有空间 · 仅自己可见</small></div></div>
+      <h2>欢迎回来</h2>
+      <p>输入你的专属口令，继续记录这一期的表现。</p>
+      <input id="access-input" type="password" placeholder="请输入口令" autocomplete="current-password">
+      <button id="access-submit" class="btn primary">进入工作台</button>
       <p id="access-error" class="err"></p>
+      <div class="gate-foot">数据保存在云端 · 手机与电脑通用</div>
     </div>
   </div>
 
