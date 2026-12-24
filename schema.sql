@@ -46,6 +46,54 @@ CREATE TABLE IF NOT EXISTS settings (
   updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS notes (
+  id TEXT PRIMARY KEY,
+  kind TEXT NOT NULL DEFAULT 'life',
+  text TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT '',
+  used INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS projects (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'dialogue',
+  stage TEXT NOT NULL DEFAULT 'topic',
+  topic TEXT NOT NULL DEFAULT '',
+  angle TEXT NOT NULL DEFAULT '',
+  script TEXT NOT NULL DEFAULT '',
+  review TEXT NOT NULL DEFAULT '',
+  cover_texts TEXT NOT NULL DEFAULT '[]',
+  cover_template TEXT NOT NULL DEFAULT 'bold',
+  cover_ratio TEXT NOT NULL DEFAULT '3:4',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS versions (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  stage TEXT NOT NULL,
+  content TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chats (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  stage TEXT NOT NULL,
+  role TEXT NOT NULL,
+  content TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS profile (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_snapshots_content ON snapshots(content_id, filled_at);
 CREATE INDEX IF NOT EXISTS idx_snapshots_platform_window ON snapshots(platform, window, filled_at);
 CREATE INDEX IF NOT EXISTS idx_contents_platform_publish ON contents(platform, publish_at);
