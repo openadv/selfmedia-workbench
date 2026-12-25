@@ -1,11 +1,11 @@
 import { diagnose, getWindow, DEFAULT_CONFIG } from '../../lib/diagnose.js';
-import { callAI, modelStatus, DEFAULT_PROFILE, BUILTIN_CRITERIA } from '../../lib/ai.js';
+import { callAI, modelStatus, setAiPrefer, normalizeAiPrefer, DEFAULT_PROFILE, BUILTIN_CRITERIA } from '../../lib/ai.js';
 import { fetchHotlists, CACHE_TTL_MS, parseVerdicts, resolveIsasToken, envDiagnostics } from '../../lib/hotlist.js';
 import { generateTopicDraft, generateRevision, parseTopicList, parseKeywordDraft, firstCover, patchSentence } from '../../lib/draft.js';
 import { generateDeepDiagnose } from '../../lib/deep-diagnose.js';
 import { parseVideoLink, extractVideoUrl, detectPlatformFromUrl } from '../../lib/ingest.js';
 import { fetchPublicData, fetchAccountWorks } from '../../lib/fetch-public.js';
-import { generateCoverImage, buildCoverPrompt, DEFAULT_IMAGE_MODEL } from '../../lib/image.js';
+import { generateCoverImage, buildCoverPrompt, coverImageRatio, DEFAULT_IMAGE_MODEL } from '../../lib/image.js';
 
 const json = (data, status = 200) => new Response(JSON.stringify(data), {
   status,
@@ -311,6 +311,11 @@ async function saveAndFetchAccount(db, { body, env }) {
       .bind(acctId, platform, nickname, url, secUid, fetchLimit, keywords, '', t, t).run();
   }
   const account = { id: acctId, platform, home_url: url, sec_uid: secUid, fetch_limit: fetchLimit };
+  // 前端先保存拿 id 立刻有反馈，再单独调 /refresh 抓取，避免抓取慢时按钮一直卡着像「没反应」
+  if (body.defer_fetch) {
+    const row = await db.prepare('SELECT * FROM accounts WHERE id = ?').bind(acctId).first();
+    return json({ account: row, fetched: false, deferred: true }, 201);
+  }
   // 抓作品列表
   let fetchResult;
   try {
@@ -461,6 +466,17 @@ async function pendingDraftIds(db, limit = 20) {
   return (r.results || []).map(x => x.id);
 }
 
+// 环境变量里没读到 ISAS_TOKEN 时，退回用设置页存进 D1 的那个值（免重新部署即可生效）
+async function effectiveEnv(db, env) {
+  if (resolveIsasToken(env).token) return env;
+  try {
+    const row = await db.prepare("SELECT value FROM settings WHERE key = 'isas_token'").first();
+    const v = String(row?.value || '').trim();
+    if (v) { const e = Object.create(env); e.ISAS_TOKEN = v; return e; }
+  } catch {}
+  return env;
+}
+
 async function getHotlistState(db, env) {
   const [cacheRow, itemRows] = await Promise.all([
     db.prepare("SELECT * FROM hotlist_cache WHERE key = 'raw'").first(),
@@ -534,6 +550,13 @@ export async function onRequest({ request, env }) {
 
   try {
     await ensureSchema(db);
+    // 每次请求取一次「模型优先级」设置（auto / agnes / spark），供 routeModel / callAI 使用
+    if (request.method === 'POST' || request.method === 'PUT') {
+      try {
+        const prefRow = await db.prepare("SELECT value FROM settings WHERE key = 'ai_prefer'").first();
+        setAiPrefer(prefRow?.value || 'auto');
+      } catch {}
+    }
 
     // GET /api/bootstrap
     if (request.method === 'GET' && (parts.length === 0 || (parts.length === 1 && parts[0] === 'bootstrap'))) {
@@ -608,7 +631,8 @@ export async function onRequest({ request, env }) {
       }));
 
       const profile = { ...DEFAULT_PROFILE, ...Object.fromEntries((profileRows.results || []).map(r => [r.key, r.value])) };
-      const hotlist = await getHotlistState(db, env);
+      const hotEnv = await effectiveEnv(db, env);
+      const hotlist = await getHotlistState(db, hotEnv);
       return json({
         platforms, diagnoseConfig, contents, overview,
         topicCategories: TOPIC_CATEGORIES,
@@ -621,7 +645,7 @@ export async function onRequest({ request, env }) {
         topicChats,
         hotlist,
         profile,
-        aiStatus: { ...modelStatus(env), isas: Boolean(resolveIsasToken(env).token), parser: Boolean(env.PARSE_API_BASE), imageModel: env.AGNES_IMAGE_MODEL || DEFAULT_IMAGE_MODEL, env: envDiagnostics(env) }
+        aiStatus: { ...modelStatus(env), isas: Boolean(resolveIsasToken(hotEnv).token), isasFromDb: Boolean(!resolveIsasToken(env).token && resolveIsasToken(hotEnv).token), parser: Boolean(env.PARSE_API_BASE), imageModel: env.AGNES_IMAGE_MODEL || DEFAULT_IMAGE_MODEL, env: envDiagnostics(env) }
       });
     }
 
@@ -1018,6 +1042,23 @@ export async function onRequest({ request, env }) {
 
     if (request.method === 'PUT' && parts.length === 1 && parts[0] === 'settings') {
       const body = await readBody(request);
+      if (body.ai_prefer !== undefined) {
+        const prefer = normalizeAiPrefer(String(body.ai_prefer));
+        await db.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('ai_prefer', ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at")
+          .bind(prefer, now()).run();
+        setAiPrefer(prefer);
+        return json({ prefer });
+      }
+      if (body.isas_token !== undefined) {
+        const v = String(body.isas_token || '').trim();
+        if (v) {
+          await db.prepare("INSERT INTO settings (key, value, updated_at) VALUES ('isas_token', ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at")
+            .bind(v, now()).run();
+        } else {
+          await db.prepare("DELETE FROM settings WHERE key = 'isas_token'").run();
+        }
+        return json({ ok: true, hasToken: Boolean(v) });
+      }
       if (body.diagnose_config && typeof body.diagnose_config === 'object') {
         const merged = { ...DEFAULT_CONFIG, ...body.diagnose_config };
         await db.prepare('INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at')
@@ -1031,35 +1072,55 @@ export async function onRequest({ request, env }) {
     if (parts.length === 2 && parts[0] === 'cover' && parts[1] === 'generate' && request.method === 'POST') {
       const body = await readBody(request);
       const prompt = buildCoverPrompt({
-        title: body.title, subtitle: body.subtitle, angle: body.angle, ratio: body.ratio
+        title: body.title, subtitle: body.subtitle, angle: body.angle, ratio: body.ratio, template: body.template
       });
-      const result = await generateCoverImage({ env, prompt, ratio: body.ratio || '3:4', size: body.size || '1K' });
-      return json(result);
+      // 底图要填进画面卡片：按模板换算生图比例（如横版左文右图 → 生 3:4 竖图），画布比例另带回来
+      const imgRatio = coverImageRatio(body.ratio || '3:4', body.template || '');
+      const result = await generateCoverImage({ env, prompt, ratio: imgRatio, size: body.size || '1K' });
+      return json({ ...result, canvasRatio: body.ratio || '3:4' });
     }
 
     // GET /api/env-check —— 后端实际可见的环境变量体检（只返回变量名，绝不返回值）
     // 用于定位「CF 里明明配了却读不到」：加错了 Production/Preview 环境、名字写错、或改完没重新部署
     if (parts.length === 1 && parts[0] === 'env-check' && request.method === 'GET') {
-      return json(envDiagnostics(env));
+      const d = envDiagnostics(env);
+      // ?probe=1 用解析出的 token 试调一次 ISAS，定位「token 是空的」还是「token 无效/被限流」
+      if (url.searchParams.get('probe') === '1') {
+        const { token } = resolveIsasToken(env);
+        if (!token) {
+          d.probe = { ok: false, reason: 'token 解析后为空（变量存在但值没填/只有空白）' };
+        } else {
+          try {
+            const r = await fetch('https://api.istero.com/resource/v1/douyin/top', { headers: { Authorization: 'Bearer ' + token } });
+            const txt = await r.text();
+            d.probe = { ok: r.ok, status: r.status, body: txt.slice(0, 200) };
+          } catch (e) {
+            d.probe = { ok: false, error: String(e?.message || e) };
+          }
+        }
+      }
+      return json(d);
     }
 
     // 热榜观察区：GET /api/hotlist?refresh=1
     if (parts.length === 1 && parts[0] === 'hotlist' && request.method === 'GET') {
-      let state = await getHotlistState(db, env);
-      if (url.searchParams.get('refresh') === '1' || state.stale) state = await refreshHotlist(db, env);
+      const hotEnv = await effectiveEnv(db, env);
+      let state = await getHotlistState(db, hotEnv);
+      if (url.searchParams.get('refresh') === '1' || state.stale) state = await refreshHotlist(db, hotEnv);
       return json(state);
     }
 
     // POST /api/hotlist/screen —— AI 按「能否落回真实素材 + 能否逼出自己判断」筛选
     if (parts.length === 2 && parts[0] === 'hotlist' && parts[1] === 'screen' && request.method === 'POST') {
       const body = await readBody(request);
-      let state = await getHotlistState(db, env);
+      const hotEnv = await effectiveEnv(db, env);
+      let state = await getHotlistState(db, hotEnv);
       if (!state.configured) {
         const d = envDiagnostics(env);
         const seen = d.keys.length ? d.keys.join(', ') : '（空：后端没收到任何环境变量）';
-        return fail(`后端没读到 ISAS_TOKEN。当前部署实际可见的变量名：${seen}。常见原因：加在 Preview 而非 Production 环境、名称不完全一致、或加密变量改完没重新部署。请在 Cloudflare「变量和密钥」的 Production 环境添加 ISAS_TOKEN 后重新部署一次；也可在设置页看「环境变量体检」。`);
+        return fail(`后端没读到可用的 ISAS_TOKEN（变量存在但值为空，或未注入）。当前可见变量：${seen}。两个办法：① 到设置页「热榜 Token」输入框直接填一次，存入 D1 立刻生效、不用重新部署；② 或在 Cloudflare 把 ISAS_TOKEN 的值补上并重新部署。`);
       }
-      if (state.stale || body.refresh) state = await refreshHotlist(db, env);
+      if (state.stale || body.refresh) state = await refreshHotlist(db, hotEnv);
       const batchAt = state.fetchedAt || '';
       const allRows = (await db.prepare('SELECT * FROM hotlist_items WHERE batch_at = ? ORDER BY platform, rank').bind(batchAt).all()).results || [];
       const queue = allRows.filter(r => body.all || r.verdict === 'unscreened').slice(0, 20);
@@ -1100,7 +1161,7 @@ export async function onRequest({ request, env }) {
           .bind(now(), v.id).run();
       }
       const draft = addedIds.length ? await runDraftBatch(db, env, addedIds, { maxItems: 2, budgetMs: 18000 }) : { done: 0, failed: 0, remaining: await countPendingDrafts(db) };
-      const stateAfter = await getHotlistState(db, env);
+      const stateAfter = await getHotlistState(db, hotEnv);
       const remaining = stateAfter.items.filter(i => i.batch_at === batchAt && i.verdict === 'unscreened').length;
       return json({ screened, fit, added: addedIds.length, draftDone: draft.done, remaining, pendingDrafts: draft.remaining, state: stateAfter });
     }
@@ -1341,7 +1402,7 @@ ${sampleText}
         const lines = String(rev.cover).split('\n').map(s => s.trim()).filter(Boolean).slice(0, 3);
         const spec = firstCover(lines);
         sets.push('cover_texts = ?'); vals.push(JSON.stringify(lines));
-        sets.push('cover_template = ?'); vals.push(spec.template || row.cover_template || 'bold');
+        sets.push('cover_template = ?'); vals.push(spec.template || row.cover_template || 'top');
         sets.push('cover_ratio = ?'); vals.push(spec.ratio || row.cover_ratio || '3:4');
       }
       sets.push('confirmed = 0');
@@ -1445,7 +1506,7 @@ ${sampleText}
         (id, title, source, stage, topic, angle, script, review, cover_texts, cover_template, cover_ratio, created_at, updated_at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
         .bind(pid, t.title, source, stage, t.title, t.angle || '', t.script || '', t.review || '',
-          t.cover_texts || '[]', t.cover_template || 'bold', t.cover_ratio || '3:4', nowStr, nowStr).run();
+          t.cover_texts || '[]', t.cover_template || 'top', t.cover_ratio || '3:4', nowStr, nowStr).run();
       if (hasScript) {
         await db.prepare('INSERT INTO chats (id, project_id, stage, role, content, created_at) VALUES (?, ?, ?, ?, ?, ?)')
           .bind(uid(), pid, 'script', 'assistant',

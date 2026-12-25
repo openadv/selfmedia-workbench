@@ -33,7 +33,7 @@ const state = {
   pipelineProjectId: null,
   pipelineStage: 'topic',
   expandAccountWorks: {},
-  cover: { title: '', subtitle: '', template: 'bold', ratio: '3:4', options: [], bgImage: '' },
+  cover: { title: '', subtitle: '', template: 'top', ratio: '3:4', options: [], bgImage: '', showGuides: true },
   topicCover: null,
   reviseLevel: 'angle',
   reviseLevelManual: false,
@@ -371,11 +371,23 @@ function renderSettings() {
       <div class="note-item" style="margin:0"><div><div class="txt">免登录公开数据直采</div><div class="meta">抖音 / B 站标题·文案·标签·点赞收藏评论分享 · 内置，无需配置</div></div><span class="tag green">在线</span></div>
       <div class="note-item" style="margin:0"><div><div class="txt">解析服务兜底（可选）</div><div class="meta">小红书 / 视频号等 · ${ai.parser ? '已配置 PARSE_API_BASE' : '未配置，抖音B站仍走内置直采'}</div></div><span class="tag ${ai.parser ? 'green' : 'amber'}">${ai.parser ? '在线' : '可选'}</span></div>
     </div>
+    <div style="margin-top:12px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+      <span style="font-size:12px;color:var(--sub)">模型优先级：</span>
+      ${[['auto', '自动（轻任务 Spark / 长文 Agnes）'], ['agnes', '优先 Agnes'], ['spark', '优先 Spark']].map(([k, l]) => `<button class="btn sm ${(ai.prefer || 'auto') === k ? 'primary' : ''}" data-action="set-ai-prefer" data-id="${k}">${l}</button>`).join('')}
+    </div>
+    <div style="font-size:11px;color:var(--muted);margin-top:6px">任一家限流（1015）或故障会<b>自动切到另一家</b>再试，不用手动干预；这里只决定平时先用谁。Agnes 3.0-flash 更会写长稿；Spark Lite 更快、更省、上下文 8K。</div>
     <div class="notes" style="margin-top:10px">内置直采：贴抖音 / B 站链接免登录取标题、文案、标签与点赞/收藏/评论/分享；小红书等其它平台可配 PARSE_API_BASE 兜底（自建 Douyin_TikTok_Download_API 或合规按次 API，环境变量 PARSE_API_BASE / PARSE_API_TOKEN / PARSE_API_MODE）。注意：抖音详情接口不返回播放量，后台独有指标（播放量、2s 跳出率、5s 完播率、完播率、平均播放时长、经济播放占比、吸粉量）仍需从创作者后台回填。</div>
     <p style="font-size:12px;color:var(--sub);margin:14px 0 0">在 Cloudflare 项目「变量和密钥」里点「添加密钥」：名称填 <b>AGNES_API_KEY</b> / <b>SPARK_API_KEY</b> / <b>ISAS_TOKEN</b>，值为各自密钥，保存后<b>重新部署一次</b>。热榜 Token 只存服务端环境变量，不进前端与聊天。可选自定义 <b>AGNES_BASE_URL</b>、<b>AGNES_MODEL</b>、<b>SPARK_BASE_URL</b>、<b>SPARK_MODEL</b>。模型只配一家也能跑，会自动回退。</p>
+    <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end">
+      <div class="field" style="flex:1;min-width:220px;margin:0">
+        <label>热榜 Token（ISAS_TOKEN）—— 环境变量读不到时直接填这里（存 D1，立刻生效、不用重新部署）</label>
+        <input id="isas-token" type="password" placeholder="${ai.isas ? (ai.isasFromDb ? '已存入数据库（重填可覆盖）' : '环境变量已生效；想在页面覆盖可在此重填') : '粘贴起零数据 api.istero.com 的 Bearer Token'}">
+      </div>
+      <button class="btn sm primary" data-action="save-isas-token">保存 Token</button>
+    </div>
     <div class="notes" style="margin-top:10px"><b>环境变量体检（后端实际可见，只列变量名、不列值）</b><br>
       可见变量：${(ai.env?.keys || []).length ? (ai.env.keys || []).map(k => esc(k)).join(' · ') : '（空，后端没收到任何变量）'}<br>
-      热榜 Token：${ai.isas ? `已读到（${esc(ai.env?.isasKey || 'ISAS_TOKEN')}）` : '<b style="color:var(--amber)">未读到</b> —— 控制台里明明加了却读不到，多半是加在 Preview 而非 Production 环境、名称不完全一致，或加密变量改完没重新部署。也可直接开 /api/env-check 看原始体检。'}<br>
+      热榜 Token：${ai.isas ? `已读到（${ai.isasFromDb ? '数据库 settings.isas_token' : '环境变量 ' + esc(ai.env?.isasKey || 'ISAS_TOKEN')}）` : `<b style="color:var(--amber)">未读到</b> —— 变量存在=${(ai.env?.keys || []).includes('ISAS_TOKEN') ? '是' : '否'}，类型 ${esc(ai.env?.isasRawType || '?')}，原始长度 ${ai.env?.isasRawLen ?? '?'}，解析后长度 ${ai.env?.isasTokenLen ?? '?'}。解析后长度为 0 说明值没填/只有空白；若长度正常则是名称不一致。也可开 /api/env-check?probe=1 直接试调一次。`}<br>
       图像模型：复用 <b>AGNES_API_KEY</b>，无需另配，当前 <b>${esc(ai.imageModel || 'agnes-image-2.5-flash')}</b>（Agnes 天使用户体验价 ¥0，可用 AGNES_IMAGE_MODEL 切换）。</div></div>
   <div class="card"><h3>诊断口径（攒够 5–10 条真实数据后再校准）</h3>
     <div class="form-grid"><div class="field"><label>启用基线所需同窗口样本数</label><input type="number" min="1" id="cfg-min" value="${cfg.minBaselineSamples}"></div>
@@ -403,7 +415,14 @@ function currentProject() {
 
 function renderCoverStudio(p) {
   const spec = coverFromData(p);
-  if (state.cover._pid !== p.id || !state.cover.title) state.cover = { ...spec, bgImage: state.cover._pid === p.id ? (state.cover.bgImage || '') : '', _pid: p.id };
+  if (state.cover._pid !== p.id || !state.cover.title) {
+    state.cover = {
+      ...spec,
+      bgImage: state.cover._pid === p.id ? (state.cover.bgImage || '') : '',
+      showGuides: state.cover.showGuides !== false,
+      _pid: p.id
+    };
+  }
   return coverStudioHtml(state.cover, 'pipeline');
 }
 
@@ -478,8 +497,22 @@ const snippet = (s, n = 110) => {
 };
 
 // 封面文字行：主标题｜副标题｜模板｜尺寸
-const COVER_TPL = { '大字报': 'bold', '底部横条': 'bar', '居中留白': 'center', bold: 'bold', bar: 'bar', center: 'center' };
+// 模板：top 竖版·上字下图 / bar 竖版·底部横条 / left 横版·左文右图 / right 横版·右文左图 / center 居中留白
+const COVER_TPL = {
+  '上字下图': 'top', '底部横条': 'bar', '居中留白': 'center', '左文右图': 'left', '右文左图': 'right', '大字报': 'top',
+  top: 'top', bar: 'bar', center: 'center', left: 'left', right: 'right', bold: 'top'
+};
 const COVER_RATIOS = ['3:4', '4:3', '9:16'];
+const COVER_RATIO_HINTS = {
+  '3:4': '3:4 竖版：小红书 / 抖音主页网格通用，上方两排标题、下方人物画面',
+  '9:16': '9:16 竖版：抖音全屏封面；抖音主页网格会按 3:4 居中裁切，主要在主页展示建议用 3:4',
+  '4:3': '4:3 横版：横屏视频 / B 站；一侧两排标题、另一侧人物画面'
+};
+function coverSafeTpl(tpl, ratio) {
+  const CS = window.CoverStudio;
+  if (!CS) return tpl || 'top';
+  return CS.normalizeTemplate(COVER_TPL[tpl] || tpl, ratio);
+}
 const PREF_SCOPE_LABELS = { topic: '选题偏好', angle: '方向偏好', voice: '说话方式', sentence: '逐句改法', cover: '封面文字' };
 const REVISE_LEVELS = {
   topic: { label: '调选题', desc: '选题 + 方向 + 稿 + 审稿 + 封面全部从源头重算', chain: '选题 → 方向 → 逐字稿 → 审稿 → 封面' },
@@ -500,16 +533,19 @@ function parseCoverLine(line) {
   return out;
 }
 function coverLine(spec) {
-  return [spec.title || '', spec.subtitle || '', COVER_TPL[spec.template] ? spec.template : 'bold', COVER_RATIOS.includes(spec.ratio) ? spec.ratio : '3:4'].join('｜');
+  const ratio = COVER_RATIOS.includes(spec.ratio) ? spec.ratio : '3:4';
+  return [spec.title || '', spec.subtitle || '', coverSafeTpl(spec.template, ratio), ratio].join('｜');
 }
 function coverFromData(raw) {
   const opts = Array.isArray(raw?.cover_texts) ? raw.cover_texts : [];
   const p = parseCoverLine(opts[0] || '');
+  const ratio = COVER_RATIOS.includes(raw?.cover_ratio) ? raw.cover_ratio : (COVER_RATIOS.includes(p.ratio) ? p.ratio : '3:4');
+  const wanted = COVER_TPL[raw?.cover_template] || COVER_TPL[p.template] || '';
   return {
     title: p.title || raw?.title || '',
     subtitle: p.subtitle || '',
-    template: COVER_TPL[raw?.cover_template] ? raw.cover_template : (COVER_TPL[p.template] ? p.template : 'bold'),
-    ratio: COVER_RATIOS.includes(raw?.cover_ratio) ? raw.cover_ratio : (COVER_RATIOS.includes(p.ratio) ? p.ratio : '3:4'),
+    template: coverSafeTpl(wanted, ratio),
+    ratio,
     options: opts
   };
 }
@@ -529,25 +565,34 @@ function sentenceRowsHtml(script, scope) {
   </div>`).join('') || '<div class="empty">暂无逐字稿</div>';
 }
 function coverStudioHtml(spec, scope) {
-  const tplBtns = Object.entries(window.CoverStudio.TEMPLATES)
-    .map(([k, l]) => `<button class="cover-opt ${spec.template === k ? 'active' : ''}" data-action="cover-tpl" data-scope="${scope}" data-id="${k}">${l}</button>`).join('');
-  const sizeBtns = Object.keys(window.CoverStudio.SIZES)
-    .map(k => `<button class="cover-opt ${spec.ratio === k ? 'active' : ''}" data-action="cover-size" data-scope="${scope}" data-id="${k}">${k}</button>`).join('');
+  const CS = window.CoverStudio;
+  const ratio = COVER_RATIOS.includes(spec.ratio) ? spec.ratio : '3:4';
+  const tplKey = CS ? CS.normalizeTemplate(spec.template, ratio) : spec.template;
+  const tplList = CS ? CS.templatesFor(ratio) : [];
+  const tplBtns = tplList
+    .map(t => `<button class="cover-opt ${tplKey === t.key ? 'active' : ''}" data-action="cover-tpl" data-scope="${scope}" data-id="${t.key}" title="${esc(t.desc)}">${t.label}</button>`).join('');
+  const curTpl = tplList.find(t => t.key === tplKey) || { desc: '' };
+  const sizeBtns = COVER_RATIOS
+    .map(k => `<button class="cover-opt ${ratio === k ? 'active' : ''}" data-action="cover-size" data-scope="${scope}" data-id="${k}">${k}</button>`).join('');
+  const guidesOn = spec.showGuides !== false;
   const opts = spec.options.length > 1
     ? `<div style="font-size:11px;color:var(--muted);margin-bottom:6px">备选封面（点一下套用）</div>
        <div class="suggest-row">${spec.options.map((o, i) => `<button class="suggest" data-action="apply-cover-opt" data-scope="${scope}" data-id="${i}">方案 ${i + 1}</button>`).join('')}</div>`
     : '';
   const bgRow = spec.bgImage
     ? `<div style="font-size:11px;color:var(--muted);margin-top:6px">底图由 Agnes 图像模型生成（当前免费），中文标题仍在这里叠加，改字不用重跑 AI。<button class="linkbtn" data-action="clear-cover-bg" data-scope="${scope}">清除底图</button></div>`
-    : `<div style="font-size:11px;color:var(--muted);margin-top:6px">目前是纯色模板底图。点「AI 生成底图」用 agnes-image-2.5-flash 出一张真实场景底图，文字照常叠上。</div>`;
+    : `<div style="font-size:11px;color:var(--muted);margin-top:6px">目前是纯色模板底图，画面区是人物剪影占位。点「AI 生成底图」按当前版式（${esc(curTpl.label || '当前模板')}）出真实场景底图，文字照常叠上。</div>`;
   return `<div class="cover-studio">
-    <div><div class="cover-preview-wrap"><canvas id="cover-canvas-${scope}"></canvas></div>
+    <div class="cover-left"><div class="cover-preview-wrap"><canvas id="cover-canvas-${scope}" class="cover-canvas"></canvas></div>
       <div style="display:flex;gap:8px;margin-top:10px"><button class="btn pink sm" style="flex:1" data-action="ai-cover-bg" data-scope="${scope}">${spec.bgImage ? '✦ 换一张底图' : '✦ AI 生成底图'}</button><button class="btn primary sm" style="flex:1" data-action="download-cover" data-scope="${scope}">下载 PNG</button></div>${bgRow}</div>
-    <div>${opts}
+    <div class="cover-right">${opts}
       <div class="field"><label>封面主标题（点字直接改，不重跑 AI）</label><textarea id="cover-title-${scope}" rows="2">${esc(spec.title)}</textarea></div>
       <div class="field" style="margin-top:10px"><label>副标题（可选）</label><input id="cover-subtitle-${scope}" value="${esc(spec.subtitle)}"></div>
-      <div style="margin-top:14px"><div style="font-size:11px;color:var(--muted);margin-bottom:6px">模板（AI 已选好，可换）</div><div class="cover-options">${tplBtns}</div></div>
-      <div><div style="font-size:11px;color:var(--muted);margin-bottom:6px">尺寸</div><div class="cover-options">${sizeBtns}</div></div>
+      <div style="margin-top:14px"><div class="cover-label">尺寸比例</div><div class="cover-options">${sizeBtns}</div>
+        <div class="cover-hint">${esc(COVER_RATIO_HINTS[ratio] || '')}</div></div>
+      <div><div class="cover-label">版式模板（文字与人物都在安全区内，不会被裁切）</div><div class="cover-options">${tplBtns}</div>
+        <div class="cover-hint">${esc(curTpl.desc || '')}</div></div>
+      <div class="cover-guides-row"><button class="cover-opt ${guidesOn ? 'active' : ''}" data-action="toggle-cover-guides" data-scope="${scope}">安全区参考线：${guidesOn ? '开' : '关'}</button><span class="cover-hint" style="margin:0">参考线只用于预览，下载的 PNG 不含参考线</span></div>
       <div class="form-actions"><button class="btn sm" data-action="save-cover-text" data-scope="${scope}">保存封面文字</button></div>
     </div>
   </div>`;
@@ -556,7 +601,7 @@ function drawCover(scope = 'pipeline', spec = null) {
   const canvas = $(`#cover-canvas-${scope}`);
   if (!canvas || !window.CoverStudio) return;
   const s = spec || (scope === 'pipeline' ? state.cover : state.topicCover);
-  window.CoverStudio.render(canvas, s);
+  window.CoverStudio.render(canvas, { ...s, guides: s.showGuides !== false });
 }
 function getCoverSpec(scope) {
   const prefix = `#cover-${scope}`;
@@ -652,9 +697,9 @@ function renderHotlist() {
         <button class="btn sm" data-action="refresh-hotlist">刷新热榜</button>
         <button class="btn sm primary" data-action="screen-hotlist">AI 筛选选题</button>
       </div>`
-    : `<div class="issue"><b>后端没读到 ISAS_TOKEN</b>
-        <p>当前部署实际可见的变量名：<b>${(state.data.aiStatus?.env?.keys || []).length ? (state.data.aiStatus.env.keys || []).map(k => esc(k)).join(' · ') : '（空）'}</b>。<br>
-        控制台里明明加了却读不到，依次检查：① 加在 <b>Production</b> 环境（不是 Preview）；② 名称严格是 <b>ISAS_TOKEN</b>；③ 加密变量改完必须<b>重新部署一次</b>才会注入到 Functions。改完回来点「刷新热榜」。也可开 /api/env-check 看原始体检。</p></div>`;
+    : `<div class="issue"><b>后端没读到可用的 ISAS_TOKEN</b>
+        <p>变量存在=${(state.data.aiStatus?.env?.keys || []).includes('ISAS_TOKEN') ? '是' : '否'}，类型 ${esc(state.data.aiStatus?.env?.isasRawType || '?')}，原始长度 ${state.data.aiStatus?.env?.isasRawLen ?? '?'}，解析后长度 ${state.data.aiStatus?.env?.isasTokenLen ?? '?'}。<br>
+        <b>解析后长度为 0 = 值没填进去/只有空白</b>：回 Cloudflare「变量和密钥」把 ISAS_TOKEN 的值填上（起零数据 api.istero.com 的 Bearer Token），加密变量改完必须重新部署一次。改完回来点「刷新热榜」。探测原始返回可开 /api/env-check?probe=1。</p></div>`;
   const cards = shown.map(i => {
     const v = i.verdict || 'unscreened';
     const cls = v === 'fit' || v === 'pooled' ? 'green' : v === 'skipped' ? 'amber' : '';
@@ -795,7 +840,7 @@ function openBindAccountModal() {
       <div style="font-size:11px;color:var(--sub);margin-top:4px">填了关键词的账号会进「爆款参考库」，在选题库点「⚡ 关键词扒爆款」时会优先抓它们近一周的高互动作品</div></div>
     <div class="form-actions"><button class="btn" data-close>取消</button><button class="btn primary" id="ba-save">绑定并抓取 →</button></div>`);
   $('#ba-save').onclick = async () => {
-    const el = $('#ba-save'); el.disabled = true; const old = el.textContent; el.textContent = '绑定并抓取中…';
+    const el = $('#ba-save'); el.disabled = true; const old = el.textContent; el.textContent = '保存中…';
     const payload = {
       platform: $('#ba-platform').value || 'douyin',
       nickname: $('#ba-nickname').value.trim(),
@@ -804,12 +849,20 @@ function openBindAccountModal() {
       fetch_limit: Number($('#ba-limit').value) || 30
     };
     try {
-      const r = await api('accounts', { method: 'POST', body: JSON.stringify(payload) });
+      // 两步走：先保存（立刻有反馈），再单独抓取（即使慢也不会像「点了没反应」）
+      const saved = await api('accounts', { method: 'POST', body: JSON.stringify({ ...payload, defer_fetch: true }) });
+      const acctId = saved.account?.id;
       closeModal(); await load();
-      if (r.fetched) toast(`已绑定并抓取 ${r.works} 条作品：新增 ${r.created}、刷新 ${r.refreshed}，其中 ${r.snapshotted} 条（近 1 周）已生成诊断快照`);
-      else toast(r.warning ? '账号已保存，但抓取失败：' + r.warning : '账号已保存');
-    } catch (e) { toast(e.message); }
-    finally { el.disabled = false; el.textContent = old; }
+      toast('账号已保存，正在抓取最近作品…');
+      if (!acctId) return;
+      el.textContent = '抓取中…';
+      const r = await api(`accounts/${acctId}/refresh`, { method: 'POST', body: JSON.stringify({}) });
+      await load();
+      toast(`抓取完成：共 ${r.works || 0} 条，新增 ${r.created || 0}、刷新 ${r.refreshed || 0}${r.snapshotted ? `，生成 ${r.snapshotted} 条诊断快照` : ''}`);
+    } catch (e) {
+      toast('绑定/抓取失败：' + (e.message || e));
+      try { await load(); } catch {}
+    } finally { el.disabled = false; el.textContent = old; }
   };
 }
 
@@ -897,7 +950,7 @@ function openNewProjectModal(prefill = '') {
     const title = $('#np-title').value.trim() || '未命名选题';
     try {
       const r = await api('projects', { method: 'POST', body: JSON.stringify({ title, source: $('#np-source').value }) });
-      closeModal(); state.pipelineProjectId = r.id; state.pipelineStage = 'topic'; state.cover = { title: '', subtitle: '', template: 'bold', ratio: '3:4' };
+      closeModal(); state.pipelineProjectId = r.id; state.pipelineStage = 'topic'; state.cover = { title: '', subtitle: '', template: 'top', ratio: '3:4', showGuides: state.cover.showGuides !== false };
       state.view = 'pipeline'; await load(); toast('项目已创建，直接说你想做什么');
     } catch (e) { toast(e.message); }
   };
@@ -967,7 +1020,7 @@ async function sendToAI(message, stage = state.pipelineStage) {
   if (btn) { btn.disabled = true; btn.textContent = 'AI 思考中…'; }
   try {
     const r = await api(`projects/${p.id}/ai`, { method: 'POST', body: JSON.stringify({ stage, message }) });
-    state.cover = { title: '', subtitle: '', template: state.cover.template, ratio: state.cover.ratio };
+    state.cover = { title: '', subtitle: '', template: state.cover.template || 'top', ratio: state.cover.ratio || '3:4', showGuides: state.cover.showGuides !== false };
     await load();
     toast(`已生成 · ${r.model}`);
   } catch (e) { toast(e.message); }
@@ -1001,7 +1054,12 @@ function openTopicDrawer(id, resetCover = false) {
   const chars = String(t.script || '').replace(/\s+/g, '').length;
   const cover = coverFromData(t);
   if (resetCover || !state.topicCover || state.topicCover._tid !== id) {
-    state.topicCover = { ...cover, bgImage: state.topicCover?._tid === id ? (state.topicCover.bgImage || '') : '', _tid: id };
+    state.topicCover = {
+      ...cover,
+      bgImage: state.topicCover?._tid === id ? (state.topicCover.bgImage || '') : '',
+      showGuides: state.topicCover?.showGuides !== false,
+      _tid: id
+    };
   }
   const chats = (state.data.topicChats?.[id] || []).slice(-6);
   const prefs = state.data.preferences || [];
@@ -1120,6 +1178,7 @@ function openHotDecisionModal(id, decision) {
 }
 
 document.addEventListener('click', async (e) => {
+  try {
   const close = e.target.closest('[data-close]');
   if (close) { closeModal(); closeDrawer(); return; }
   const nav = e.target.closest('[data-view]');
@@ -1155,6 +1214,20 @@ document.addEventListener('click', async (e) => {
       toast(err.message);
       await load(); openContentDrawer(id);
     } finally { el.disabled = false; el.textContent = old; }
+  }
+  else if (action === 'set-ai-prefer') {
+    const r = await api('settings', { method: 'PUT', body: JSON.stringify({ ai_prefer: id }) });
+    await load();
+    toast('模型优先级已设为：' + ({ auto: '自动', agnes: '优先 Agnes', spark: '优先 Spark' }[r.prefer] || r.prefer));
+  }
+  else if (action === 'save-isas-token') {
+    const val = ($('#isas-token')?.value || '').trim();
+    if (!val) { toast('先在输入框粘贴 Token 再点保存'); }
+    else {
+      await api('settings', { method: 'PUT', body: JSON.stringify({ isas_token: val }) });
+      await load();
+      toast('热榜 Token 已保存到数据库并立即生效，去「热榜观察」点刷新热榜试试');
+    }
   }
   else if (action === 'bind-account') openBindAccountModal();
   else if (action === 'refresh-account') {
@@ -1226,9 +1299,9 @@ document.addEventListener('click', async (e) => {
       await finishDrafts(true); openTopicDrawer(r.id);
     } catch (err) { toast(err.message); }
   } else if (action === 'new-project') openNewProjectModal();
-  else if (action === 'open-project') { state.pipelineProjectId = id; state.pipelineStage = currentProject()?.stage || 'topic'; state.cover = { title: '', subtitle: '', template: 'bold', ratio: '3:4' }; state.view = 'pipeline'; render(); }
+  else if (action === 'open-project') { state.pipelineProjectId = id; state.pipelineStage = currentProject()?.stage || 'topic'; state.cover = { title: '', subtitle: '', template: 'top', ratio: '3:4', showGuides: state.cover.showGuides !== false }; state.view = 'pipeline'; render(); }
   else if (action === 'del-project') { if (confirm('删除这个项目及全部对话与版本？')) { await api('projects/' + id, { method: 'DELETE' }); state.pipelineProjectId = null; await load(); toast('已删除'); } }
-  else if (action === 'stage-tab') { state.pipelineStage = id; state.cover = { title: '', subtitle: '', template: state.cover.template, ratio: state.cover.ratio }; const p = currentProject(); if (p) await api('projects/' + p.id, { method: 'PATCH', body: JSON.stringify({ stage: id }) }); render(); }
+  else if (action === 'stage-tab') { state.pipelineStage = id; state.cover = { title: '', subtitle: '', template: state.cover.template || 'top', ratio: state.cover.ratio || '3:4', showGuides: state.cover.showGuides !== false }; const p = currentProject(); if (p) await api('projects/' + p.id, { method: 'PATCH', body: JSON.stringify({ stage: id }) }); render(); }
   else if (action === 'next-stage') {
     const idx = STAGES.findIndex(s => s.key === state.pipelineStage);
     if (idx < STAGES.length - 1) { state.pipelineStage = STAGES[idx + 1].key; const p = currentProject(); if (p) await api('projects/' + p.id, { method: 'PATCH', body: JSON.stringify({ stage: state.pipelineStage }) }); render(); toast('已推进到「' + STAGES[idx + 1].label + '」'); }
@@ -1256,7 +1329,7 @@ document.addEventListener('click', async (e) => {
     const old = el.textContent; el.disabled = true; el.textContent = '生成底图中…（约 10–40 秒）';
     try {
       const r = await api('cover/generate', { method: 'POST', body: JSON.stringify({
-        title: spec.title, subtitle: spec.subtitle, ratio: spec.ratio
+        title: spec.title, subtitle: spec.subtitle, ratio: spec.ratio, template: spec.template
       }) });
       await window.CoverStudio.preloadBackground(r.image);
       target.bgImage = r.image;
@@ -1277,14 +1350,34 @@ document.addEventListener('click', async (e) => {
   } else if (action === 'cover-tpl' || action === 'cover-size') {
     const scope = el.dataset.scope || 'pipeline';
     const target = scope === 'pipeline' ? state.cover : state.topicCover;
-    if (action === 'cover-tpl') target.template = id; else target.ratio = id;
+    if (action === 'cover-tpl') target.template = id;
+    else {
+      target.ratio = id;
+      // 换比例后原模板不适用（如竖版上字下图 → 横版），自动切到该比例的默认模板
+      if (!window.CoverStudio.templatesFor(id).some(t => t.key === target.template)) {
+        target.template = window.CoverStudio.defaultTemplate(id);
+      }
+    }
     Object.assign(target, getCoverSpec(scope));
+    if (scope === 'pipeline') render(); else openTopicDrawer(target._tid);
+  } else if (action === 'toggle-cover-guides') {
+    const scope = el.dataset.scope || 'pipeline';
+    const target = scope === 'pipeline' ? state.cover : state.topicCover;
+    if (!target) return;
+    Object.assign(target, getCoverSpec(scope));
+    target.showGuides = target.showGuides === false;
     if (scope === 'pipeline') render(); else openTopicDrawer(target._tid);
   } else if (action === 'download-cover') {
     const scope = el.dataset.scope || 'pipeline';
     const spec = getCoverSpec(scope);
+    const canvas = $(`#cover-canvas-${scope}`);
+    if (!canvas || !window.CoverStudio) return;
+    // 导出前重绘一次、关掉安全区参考线；下载完再恢复预览（带参考线）
+    if (spec.bgImage) await window.CoverStudio.preloadBackground(spec.bgImage);
+    window.CoverStudio.render(canvas, { ...spec, guides: false });
+    window.CoverStudio.download(canvas, '封面-' + spec.ratio.replace(':', 'x') + '.png');
     drawCover(scope, spec);
-    window.CoverStudio.download($(`#cover-canvas-${scope}`), '封面-' + spec.ratio.replace(':', 'x') + '.png');
+    toast('已下载 PNG（' + spec.ratio + '，不含安全区参考线）');
   } else if (action === 'save-cover-text') {
     const scope = el.dataset.scope || 'pipeline';
     const spec = getCoverSpec(scope);
@@ -1292,7 +1385,7 @@ document.addEventListener('click', async (e) => {
     if (scope === 'pipeline') {
       const p = currentProject();
       const before = coverFromData(p).title;
-      await api('projects/' + p.id, { method: 'PATCH', body: JSON.stringify({ cover_texts: [line], cover_template: spec.template, cover_ratio: spec.ratio }) });
+      await api('projects/' + p.id, { method: 'PATCH', body: JSON.stringify({ cover_texts: [line], cover_template: coverSafeTpl(spec.template, spec.ratio), cover_ratio: spec.ratio }) });
       if (spec.title !== before) await api('preferences', { method: 'POST', body: JSON.stringify({ scope: 'cover', rule: `封面文字用「${spec.title}」这类写法${before ? `，不要「${before}」` : ''}` }) });
       await load(); toast('封面文字已保存，AI 已记住这个改法');
     } else {
@@ -1301,7 +1394,7 @@ document.addEventListener('click', async (e) => {
       const before = coverFromData(t).title;
       await api('topics/' + tid, { method: 'PATCH', body: JSON.stringify({
         cover_texts: [line, ...(state.topicCover.options || []).slice(1)],
-        cover_template: spec.template, cover_ratio: spec.ratio,
+        cover_template: coverSafeTpl(spec.template, spec.ratio), cover_ratio: spec.ratio,
         coverPatch: { before, after: spec.title }
       }) });
       await load(); openTopicDrawer(tid, true); toast('封面文字已保存，不重跑 AI');
@@ -1310,7 +1403,12 @@ document.addEventListener('click', async (e) => {
     const scope = el.dataset.scope || 'pipeline';
     const target = scope === 'pipeline' ? state.cover : state.topicCover;
     const opts = target.options || [];
-    Object.assign(target, parseCoverLine(opts[Number(id)] || ''));
+    const parsed = parseCoverLine(opts[Number(id)] || '');
+    if (parsed.title) target.title = parsed.title;
+    if (parsed.subtitle) target.subtitle = parsed.subtitle;
+    if (parsed.ratio && COVER_RATIOS.includes(parsed.ratio)) target.ratio = parsed.ratio;
+    if (parsed.template) target.template = parsed.template;
+    target.template = coverSafeTpl(target.template, target.ratio);
     if (scope === 'pipeline') render(); else openTopicDrawer(target._tid);
   } else if (action === 'save-config') {
     await api('settings', { method: 'PUT', body: JSON.stringify({ diagnose_config: { minBaselineSamples: Number($('#cfg-min').value), motherCompletionMultiplier: Number($('#cfg-mother').value), bounce2sHighPct: Number($('#cfg-bounce').value), finish5sLowPct: Number($('#cfg-finish').value) } }) });
@@ -1441,7 +1539,7 @@ document.addEventListener('click', async (e) => {
     try {
       const r = await api(`topics/${id}/start`, { method: 'POST' });
       state.pipelineProjectId = r.projectId; state.pipelineStage = r.stage || 'script';
-      state.cover = { title: '', subtitle: '', template: 'bold', ratio: '3:4' };
+      state.cover = { title: '', subtitle: '', template: 'top', ratio: '3:4', showGuides: state.cover.showGuides !== false };
       await load(); state.view = 'pipeline'; render();
       toast(r.prefilled ? '方向与逐字稿已预填，直接念一遍或继续改' : '已进创作流水线');
     } catch (err) { toast(err.message); }
@@ -1463,11 +1561,15 @@ document.addEventListener('click', async (e) => {
     } catch (err) { toast(err.message); }
     finally { el.disabled = false; el.textContent = old; }
   }
+  } catch (err) {
+    console.error('[action error]', err);
+    toast('操作失败：' + (err?.message || String(err)));
+  }
 });
 
 document.addEventListener('change', (e) => {
   if (e.target.id === 'filter-platform') { state.platformFilter = e.target.value; render(); }
-  if (e.target.id === 'project-select') { state.pipelineProjectId = e.target.value; const p = currentProject(); state.pipelineStage = p?.stage || 'topic'; state.cover = { title: '', subtitle: '', template: 'bold', ratio: '3:4' }; render(); }
+  if (e.target.id === 'project-select') { state.pipelineProjectId = e.target.value; const p = currentProject(); state.pipelineStage = p?.stage || 'topic'; state.cover = { title: '', subtitle: '', template: 'top', ratio: '3:4', showGuides: state.cover.showGuides !== false }; render(); }
 });
 document.addEventListener('input', (e) => {
   if (e.target.id === 'cover-title-pipeline' || e.target.id === 'cover-subtitle-pipeline') {
