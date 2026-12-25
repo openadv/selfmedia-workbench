@@ -22,6 +22,9 @@ CREATE TABLE IF NOT EXISTS contents (
   author TEXT NOT NULL DEFAULT '',
   public_stats TEXT NOT NULL DEFAULT '{}',
   account_id TEXT NOT NULL DEFAULT '',
+  video_play_url TEXT NOT NULL DEFAULT '',
+  duration INTEGER,
+  teardown_json TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   FOREIGN KEY (platform) REFERENCES platforms(id)
@@ -179,12 +182,28 @@ CREATE TABLE IF NOT EXISTS accounts (
   sec_uid TEXT NOT NULL DEFAULT '',
   fetch_limit INTEGER NOT NULL DEFAULT 30,
   keywords TEXT NOT NULL DEFAULT '',
+  kind TEXT NOT NULL DEFAULT 'mine',
+  meta TEXT NOT NULL DEFAULT '{}',
   last_fetched_at TEXT,
   last_error TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_accounts_platform ON accounts(platform, updated_at);
+
+-- 全自动流水线运行记录：机器硬规则 + AI 审稿，打回意见沉淀为偏好记忆
+CREATE TABLE IF NOT EXISTS runs (
+  id TEXT PRIMARY KEY,
+  topic_id TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'queued',
+  stage TEXT NOT NULL DEFAULT 'gather',
+  round INTEGER NOT NULL DEFAULT 1,
+  feedback TEXT NOT NULL DEFAULT '',
+  state TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  finished_at TEXT
+);
 
 INSERT OR IGNORE INTO platforms (id, name, fields_json, updated_at) VALUES
 ('douyin', '抖音',
