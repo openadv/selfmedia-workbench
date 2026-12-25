@@ -3,7 +3,7 @@ import { callAI, modelStatus, setAiPrefer, normalizeAiPrefer, DEFAULT_PROFILE, B
 import { fetchHotlists, CACHE_TTL_MS, parseVerdicts, resolveIsasToken, envDiagnostics } from '../../lib/hotlist.js';
 import { generateTopicDraft, generateRevision, parseTopicList, parseKeywordDraft, firstCover, patchSentence } from '../../lib/draft.js';
 import { generateDeepDiagnose } from '../../lib/deep-diagnose.js';
-import { parseVideoLink, extractVideoUrl, detectPlatformFromUrl } from '../../lib/ingest.js';
+import { parseVideoLink, extractVideoUrl, detectPlatformFromUrl, normalizeParsed } from '../../lib/ingest.js';
 import { fetchPublicData, fetchAccountWorks, extractAwemeId } from '../../lib/fetch-public.js';
 import { generateCoverImage, buildCoverPrompt, coverImageRatio, DEFAULT_IMAGE_MODEL } from '../../lib/image.js';
 import { runStep, ruleCheck, STAGE_LABELS as PIPE_STAGE_LABELS, MAX_ROUNDS } from '../../lib/pipeline.js';
@@ -402,6 +402,29 @@ async function doFetchAccount(db, { account, acctId, env, keepNickname = '' }) {
 
 // 批量导入作品链接：抖音免登录作品列表已不可用时的兜底——粘贴自己的作品分享链接，一条条抓公开数据入库
 async function importAccountLinks(db, { account, text, env }) {
+  // 也支持直接粘贴浏览器里那份作品列表 JSON（aweme/post 的响应）：签名由浏览器做，这边只解析入库
+  const rawText = String(text || '').trim();
+  if (/^\s*[[{]/.test(rawText) && /"aweme_(list|detail)"/.test(rawText)) {
+    let obj = null;
+    try { obj = JSON.parse(rawText); } catch { obj = null; }
+    const list = Array.isArray(obj?.aweme_list) ? obj.aweme_list
+      : (obj?.aweme_detail ? [obj.aweme_detail] : (Array.isArray(obj) ? obj : []));
+    if (list.length) {
+      const works = [];
+      for (const item of list) {
+        try {
+          const url = item?.share_url || (item?.aweme_id ? `https://www.douyin.com/video/${item.aweme_id}` : '');
+          const parsed = normalizeParsed({ data: { aweme_detail: item } }, url);
+          if (parsed && (parsed.title || parsed.caption || parsed.video_url)) works.push({ ...parsed, video_url: parsed.video_url || url, aweme_id: item.aweme_id || extractAwemeId(url) });
+        } catch {}
+      }
+      if (works.length) {
+        const sync = await upsertAccountWorks(db, { account, works, env });
+        await db.prepare('UPDATE accounts SET last_fetched_at = ?, updated_at = ? WHERE id = ?').bind(now(), now(), account.id).run();
+        return { ...sync, total: works.length, failed: [], via: 'json' };
+      }
+    }
+  }
   const urls = [];
   for (const raw of String(text || '').split(/[\s,，、\n]+/)) {
     const u = extractVideoUrl(raw);
@@ -1094,9 +1117,26 @@ export async function onRequest({ request, env }) {
       const platformRow = await db.prepare('SELECT * FROM platforms WHERE id = ?').bind(content.platform).first();
       const fields = parseFields(platformRow || {});
       const { profile, notes, prefs } = await loadProfileNotes(db);
+      // 账号背景 + 账号内中位点赞 + 对标样本 + 已有拆解，都给复盘当参照（没有就留空，不编）
+      let account = {}, accountMedian = null, accountSamples = 0;
+      if (content.account_id) {
+        account = (await db.prepare('SELECT * FROM accounts WHERE id = ?').bind(content.account_id).first()) || {};
+        const others = await db.prepare('SELECT public_stats FROM contents WHERE account_id = ? AND id <> ?').bind(content.account_id, id).all();
+        const likes = (others.results || []).map(r => parseJson(r.public_stats, {}).likes).filter(v => typeof v === 'number' && v > 0).sort((a, b) => a - b);
+        accountSamples = likes.length;
+        if (likes.length >= 2) accountMedian = { likes: likes[Math.floor(likes.length / 2)] };
+      }
+      const benchRows = await db.prepare("SELECT c.title, c.caption, c.public_stats, a.nickname FROM contents c JOIN accounts a ON a.id = c.account_id WHERE a.kind = 'benchmark' AND c.platform = ? ORDER BY c.publish_at DESC LIMIT 30").bind(content.platform).all();
+      const benchHeat = (s) => (s.likes || 0) + (s.favorites || 0) * 2 + (s.comments || 0) * 3 + (s.shares || 0) * 4;
+      const bench = (benchRows.results || []).map(r => {
+        const s = parseJson(r.public_stats, {});
+        return { title: r.title, caption: r.caption, author: r.nickname, s, heat: benchHeat(s) };
+      }).sort((a, b) => b.heat - a.heat).slice(0, 6);
+      const teardownForDeep = parseJson(content.teardown_json, null);
       const deep = await generateDeepDiagnose({
         env, content, report, metrics: parseMetrics(snap),
-        fieldLabels: labelMap(fields), fieldTypes: typeMap(fields), profile, notes, prefs
+        fieldLabels: labelMap(fields), fieldTypes: typeMap(fields), profile, notes, prefs,
+        account, accountMedian, accountSamples, bench, teardown: teardownForDeep
       });
       if (diag) await db.prepare('UPDATE diagnoses SET deep_json = ? WHERE id = ?').bind(JSON.stringify(deep), diag.id).run();
       return json({ deep });

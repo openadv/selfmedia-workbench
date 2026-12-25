@@ -1,7 +1,7 @@
 const $ = (s, root = document) => root.querySelector(s);
 const $$ = (s, root = document) => [...root.querySelectorAll(s)];
 // 界面版本：部署后在侧栏底部显示，用来确认浏览器加载的是不是最新前端（不是旧缓存）
-const APP_VERSION = '20261226a';
+const APP_VERSION = '20261226b';
 console.log('[workbench] app.js version', APP_VERSION);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const num = (n) => (n === null || n === undefined) ? '—' : Number(n).toLocaleString('zh-CN');
@@ -27,6 +27,7 @@ const state = {
   accessCode: sessionStorage.getItem('wb_access_code') || '',
   data: null,
   view: 'overview',
+  contentId: null,
   platformFilter: 'all',
   archiveTab: 'life',
   topicsTab: 'pool',
@@ -44,6 +45,7 @@ const state = {
 };
 
 const VIEW_TITLES = {
+  content: ['视频复盘', '左边看视频与逐字稿，右边是 AI 诊断与改法'],
   overview: ['账号总览', '导入视频文案 + 后台数字回填，按数据年龄做深度诊断'],
   analysis: ['复盘中心', '只放 AI 深度复盘、爆款母体与账号基线，不再重复作品列表'],
   calendar: ['发布日历', '待发/已发/待回填按日期排布，验收通过的选题自动进「待发」'],
@@ -108,10 +110,26 @@ async function load() {
 }
 
 function deepHtml(deep, contentId) {
-  if (!deep) return `<div class="deep-callout"><div><b>✦ AI 深度复盘</b><div style="font-size:12px;color:var(--sub);margin-top:3px">把数据、漏斗和逐字稿对上：为什么好、为什么不好、定位到哪句改、怎么防止再犯。</div></div>
+  if (!deep) return `<div class="deep-callout"><div><b>✦ AI 深度复盘</b><div style="font-size:12px;color:var(--sub);margin-top:3px">把数据、漏斗、公开互动和逐字稿对上：为什么好、为什么不好、定位到哪句改、下一条怎么验证。</div></div>
     <button class="btn primary sm" data-action="deep-diagnose" data-id="${contentId}">生成深度复盘</button></div>`;
+  const reads = (deep.dataRead || []).map(d => {
+    const cls = d.tag === '强' ? 'good' : d.tag === '弱' ? 'bad' : '';
+    const tagCls = d.tag === '强' ? 'green' : d.tag === '弱' ? 'red' : d.tag === '缺数据' ? 'amber' : '';
+    return `<div class="read-item ${cls}">
+      <div class="read-top"><b>${esc(d.metric)}</b><span class="read-val">${esc(d.value || '—')}</span>${d.tag ? `<span class="tag ${tagCls}">${esc(d.tag)}</span>` : ''}</div>
+      ${d.baseline && d.baseline !== '—' ? `<div class="read-base">基线 ${esc(d.baseline)}</div>` : ''}
+      ${d.reading ? `<div class="read-reading">${esc(d.reading)}</div>` : ''}
+    </div>`;
+  }).join('');
+  const readsBlock = reads ? `<div class="report-section"><h5>数据读数（先看数字说明了什么）</h5><div class="read-grid">${reads}</div></div>` : '';
   const good = (deep.whyGood || []).map(g => `<div class="deep-item"><div class="evi">${esc(g.evidence)}</div><div>${esc(g.why)}</div>${g.keep ? `<div class="keep">保留动作：${esc(g.keep)}</div>` : ''}</div>`).join('') || '<div class="muted">暂无明显强项</div>';
   const bad = (deep.whyBad || []).map(b => `<div class="deep-item"><div class="evi">${esc(b.evidence)}</div><div>${esc(b.why)}</div>${b.stage ? `<div class="stage">环节：${esc(b.stage)}</div>` : ''}</div>`).join('') || '<div class="muted">暂无明显短板</div>';
+  const lines = (deep.lineNotes || []).map(n => `<div class="line-note">
+    <div class="ln-quote">「${esc(n.quote)}」</div>
+    ${n.issue ? `<div class="ln-issue"><b>这句的问题</b>${esc(n.issue)}</div>` : ''}
+    ${n.fix ? `<div class="ln-fix"><b>改成</b>${esc(n.fix)}</div>` : ''}
+  </div>`).join('');
+  const linesBlock = lines ? `<div class="report-section"><h5>逐句批注（照着他的原话挑出来的）</h5>${lines}</div>` : '';
   const fixes = (deep.fixes || []).map((f, i) => `<div class="fix-card">
     <div class="fix-evi">${esc(f.evidence || f.cause)}</div>
     ${f.cause ? `<div><b>病因</b>${esc(f.cause)}</div>` : ''}
@@ -119,6 +137,14 @@ function deepHtml(deep, contentId) {
     ${f.rewrite ? `<div><b>改成</b>${esc(f.rewrite)}</div>` : ''}
     ${f.prevent ? `<div class="fix-prevent"><span>下次预防：${esc(f.prevent)}</span><button class="btn sm" data-action="save-prevent" data-id="${contentId}" data-index="${i}">记入 AI 记忆</button></div>` : ''}
   </div>`).join('');
+  const exps = (deep.nextExperiments || []).map((e, i) => `<div class="exp-item">
+    <b>实验 ${i + 1} · ${esc(e.test)}</b>
+    ${e.how ? `<div><b>怎么做</b>${esc(e.how)}</div>` : ''}
+    ${e.watch ? `<div><b>看什么算成立</b>${esc(e.watch)}</div>` : ''}
+  </div>`).join('');
+  const expsBlock = exps ? `<div class="report-section"><h5>下一条就验证（一次只改一个变量）</h5>${exps}</div>` : '';
+  const limits = (deep.honestLimits || []).length
+    ? `<div class="report-section"><h5>这份判断看不到的</h5><div class="limits-box">${deep.honestLimits.map(x => `<div>· ${esc(x)}</div>`).join('')}</div></div>` : '';
   const m = deep.mother || {};
   const motherBlock = (m.reusable?.length || m.splits?.length || m.gap) ? `<div class="report-section"><h5>母体复用与裂变</h5>
     ${m.reusable?.length ? `<div class="reuse-list">${m.reusable.map(r => `<div>· ${esc(r)}</div>`).join('')}</div>` : ''}
@@ -128,9 +154,13 @@ function deepHtml(deep, contentId) {
   </div>` : '';
   return `<div class="deep-report">
     <div class="deep-verdict">${esc(deep.verdict || '深度复盘完成')}</div>
+    ${readsBlock}
     <div class="deep-grid"><div class="deep-col good"><h5>为什么好 · 数据证据</h5>${good}</div><div class="deep-col bad"><h5>为什么不好 · 数据证据</h5>${bad}</div></div>
+    ${linesBlock}
     ${fixes ? `<div class="report-section"><h5>具体怎么改（只改问题处，不整条重做）</h5>${fixes}</div>` : ''}
+    ${expsBlock}
     ${motherBlock}
+    ${limits}
     <div class="form-actions"><button class="btn sm" data-action="deep-diagnose" data-id="${contentId}">重新深度复盘</button></div>
   </div>`;
 }
@@ -177,8 +207,8 @@ function contentRows(items, { compact = false } = {}) {
   if (!items.length) return '<div class="empty"><b>还没有定稿视频</b>点右上角「导入视频 / 文案」，贴链接或逐字稿即可。</div>';
   const platformName = Object.fromEntries((state.data?.platforms || []).map(p => [p.id, p.name]));
   const head = compact
-    ? '<tr><th>内容</th><th>发布时间</th><th>数据年龄</th><th>播放</th><th>状态</th></tr>'
-    : '<tr><th>标题</th><th>平台</th><th>发布时间</th><th>数据年龄</th><th>播放</th><th>点赞</th><th>完播率</th><th>状态</th></tr>';
+    ? '<tr><th>内容</th><th>发布时间</th><th>数据年龄</th><th>播放</th><th>状态</th><th>操作</th></tr>'
+    : '<tr><th>标题</th><th>平台</th><th>发布时间</th><th>数据年龄</th><th>播放</th><th>点赞</th><th>完播率</th><th>状态</th><th>操作</th></tr>';
   const body = items.map(c => {
     const m = c.latest_snapshot?.metrics || {};
     const r = c.latest_report;
@@ -190,7 +220,7 @@ function contentRows(items, { compact = false } = {}) {
     const cells = compact
       ? `<td class="title-cell">${titleCell}</td><td>${shortTime(c.publish_at)}</td><td>${esc(age)}</td><td>${num(m.views)}</td><td>${status}</td>`
       : `<td class="title-cell">${titleCell}</td><td>${esc(platformName[c.platform] || c.platform)}</td><td>${shortTime(c.publish_at)}</td><td>${esc(age)}</td><td>${num(m.views)}</td><td>${num(m.likes)}</td><td>${formatMetric(m.completion, 'pct')}</td><td>${status}</td>`;
-    return `<tr data-content="${c.id}">${cells}</tr>`;
+    return `<tr data-content="${c.id}">${cells}<td><button class="linkbtn del-link" data-action="del-content" data-id="${c.id}">删除</button></td></tr>`;
   }).join('');
   return `<div class="table-wrap"><table><thead>${head}</thead><tbody>${body}</tbody></table></div>`;
 }
@@ -1019,6 +1049,7 @@ function renderInner() {
   renderTopActions();
   const root = $('#view-root');
   root.innerHTML = ({
+    content: renderContentPage,
     overview: renderOverview, benchmarks: renderBenchmarks, analysis: renderAnalysis, calendar: renderCalendar,
     topiclib: renderTopicLib, hotlist: renderHotlist,
     pipeline: renderPipeline, archive: renderArchive, settings: renderSettings,
@@ -1121,8 +1152,9 @@ function openImportLinksModal(accountId) {
   if (!acc) return;
   const isBench = acc.kind === 'benchmark';
   openModal(`<div class="panel-head"><h2>${isBench ? '粘贴对标爆款链接' : '粘贴我的作品链接'} · ${esc(acc.nickname || acc.home_url || '')}</h2><button class="close-btn" data-close>×</button></div>
-    <div class="import-hint">在抖音里点开视频 → 分享 → 复制链接，一行贴一条（支持 v.douyin.com 短链 / www.douyin.com/video/数字）。系统逐条抓标题、文案、点赞/收藏/评论、封面与视频直链，并挂到这个账号下。</div>
-    <div class="field" style="margin-top:10px"><textarea id="imp-text" rows="8" placeholder="https://v.douyin.com/xxxxx/&#10;https://www.douyin.com/video/7xxxxxxxxxxxxxxxx"></textarea></div>
+    <div class="import-hint"><b>方式一（逐条）</b>：抖音里点开视频 → 分享 → 复制链接，一行贴一条（支持 v.douyin.com 短链 / www.douyin.com/video/数字）。<br>
+      <b>方式二（一次搬全部）</b>：电脑登录抖音网页版打开这个主页 → 按 F12 开 Network → 滚一下页面，找到名为 <code>post</code>（aweme/post）的请求 → 右键 <b>Copy response</b> → 把整段 JSON 贴进来。系统识别到 <code>aweme_list</code> 会一次解析成几十条，签名由你的浏览器完成，这里只负责解析入库。</div>
+    <div class="field" style="margin-top:10px"><textarea id="imp-text" rows="8" placeholder="https://v.douyin.com/xxxxx/&#10;https://www.douyin.com/video/7xxxxxxxxxxxxxxxx&#10;（或整段粘 aweme_list JSON）"></textarea></div>
     <div class="form-actions"><button class="btn" data-close>取消</button><button class="btn primary" id="imp-save">开始导入 →</button></div>`);
   $('#imp-save').onclick = async () => {
     const text = $('#imp-text').value.trim();
@@ -1131,7 +1163,8 @@ function openImportLinksModal(accountId) {
     try {
       const r = await api(`accounts/${accountId}/import`, { method: 'POST', body: JSON.stringify({ text }) });
       closeModal(); await load();
-      toast(`导入完成：共 ${r.total} 条链接，入库 ${r.created || 0} 条新增 / ${r.refreshed || 0} 条更新${r.failed?.length ? `，${r.failed.length} 条失败` : ''}`);
+      const src = r.via === 'json' ? '（从作品列表 JSON 一次解析）' : '';
+      toast(`导入完成${src}：共 ${r.total} 条，入库 ${r.created || 0} 条新增 / ${r.refreshed || 0} 条更新${r.failed?.length ? `，${r.failed.length} 条失败` : ''}`);
     } catch (e) { toast(e.message); }
     finally { el.disabled = false; el.textContent = old; }
   };
@@ -1186,10 +1219,20 @@ function teardownHtml(td, contentId) {
   </div>`;
 }
 
-function openContentDrawer(id) {
-  const c = (state.data.contents || []).find(x => x.id === id);
-  if (!c) return;
-  state.drawerContentId = id;
+function openContentDetail(id) {
+  if (!(state.data?.contents || []).some(x => x.id === id)) { toast('这条内容不存在或已删除'); return; }
+  state.contentId = id;
+  state.view = 'content';
+  closeDrawer();
+  render();
+  try { window.scrollTo(0, 0); } catch {}
+}
+// 兼容旧调用点：点内容统一进入「视频复盘页」
+function openContentDrawer(id) { openContentDetail(id); }
+
+function renderContentPage() {
+  const c = (state.data.contents || []).find(x => x.id === state.contentId) || null;
+  if (!c) return `<div class="card"><div class="empty"><div class="big">◧</div><b>找不到这条内容</b>可能已被删除。<div style="margin-top:12px"><button class="btn primary" data-action="back-view" data-id="overview">← 回账号总览</button></div></div></div>`;
   const platform = (state.data.platforms || []).find(p => p.id === c.platform);
   const stats = c.public_stats || {};
   const statBits = [];
@@ -1201,38 +1244,57 @@ function openContentDrawer(id) {
   const weekAgo = new Date(Date.now() - 7 * 86400000).toISOString();
   const isStaleWork = Boolean(c.account_id) && !c.latest_snapshot && (c.publish_at || '') < weekAgo && c.video_url;
   const asrReady = Boolean(state.data.aiStatus?.asr);
+  const acct = (state.data.accounts || []).find(a => a.id === c.account_id);
+  const backTo = acct?.kind === 'benchmark' ? 'benchmarks' : 'overview';
+  const backLabel = acct?.kind === 'benchmark' ? '对标账号' : '账号总览';
   const videoBlock = c.video_play_url
-    ? `<video controls playsinline preload="none" poster="${esc(c.cover_url || '')}" src="${esc(c.video_play_url)}" style="width:100%;max-height:340px;border-radius:10px;background:#000;margin-bottom:10px"></video>
-       <div style="font-size:11px;color:var(--muted);margin:-4px 0 10px">没加载出来说明抖音 CDN 限制了外链，点下面「打开原视频」看</div>`
-    : (c.cover_url ? `<img src="${esc(c.cover_url)}" alt="封面" style="width:100%;max-height:280px;object-fit:contain;border-radius:10px;margin-bottom:12px">` : '');
-  const body = `<div class="panel-head"><h2>${esc(c.title)}</h2><button class="close-btn" data-close>×</button></div>
-    ${isStaleWork ? `<div class="stale-hint">这条是更早抓取的历史作品，公开数据可能偏旧。点「刷新公开数据」按需更新并生成一次诊断快照。</div>` : ''}
-    <div style="font-size:12px;color:var(--sub);margin-bottom:10px">${esc(platform?.name || c.platform)} · 发布于 ${fmtTime(c.publish_at)}${c.author ? ' · ' + esc(c.author) : ''}${c.duration ? ` · ${c.duration} 秒` : ''}</div>
-    ${videoBlock}
-    ${statBits.length ? `<div class="notes" style="margin-bottom:10px">公开数据：${esc(statBits.join(' · '))}</div>` : ''}
-    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px">
-      ${c.video_url ? `<a class="btn sm" href="${esc(c.video_url)}" target="_blank" rel="noopener">↗ 打开原视频</a>` : ''}
-      ${c.video_url ? `<button class="btn sm" data-action="refresh-public" data-id="${c.id}">↻ 刷新公开数据</button>` : ''}
-      <button class="btn sm" data-action="fill" data-id="${c.id}">回填后台数字</button>
+    ? `<video class="content-video" controls playsinline preload="metadata" poster="${esc(c.cover_url || '')}" src="${esc(c.video_play_url)}"></video>
+       <div class="video-hint">没加载出来说明抖音 CDN 限制了外链，点下面「↗ 打开原视频」。</div>`
+    : (c.cover_url
+      ? `<img class="content-cover" src="${esc(c.cover_url)}" alt="封面">`
+      : `<div class="video-empty"><b>这条没有视频直链</b><div>抖音只对「粘贴链接导入 / 解析过」的作品下发直链。贴一次作品链接重新导入，或直接点「↗ 打开原视频」。</div></div>`);
+  const left = `<div class="content-col">
+    <div class="card">
+      <button class="linkbtn back-link" data-action="back-view" data-id="${backTo}">← 返回${backLabel}</button>
+      <h2 class="content-title">${esc(c.title)}</h2>
+      <div class="content-meta">${esc(platform?.name || c.platform)} · 发布于 ${fmtTime(c.publish_at)}${c.author ? ' · ' + esc(c.author) : ''}${c.duration ? ` · ${c.duration} 秒` : ''}</div>
+      ${videoBlock}
+      ${statBits.length ? `<div class="notes" style="margin:10px 0">公开互动：${esc(statBits.join(' · '))}</div>` : ''}
+      ${isStaleWork ? `<div class="stale-hint">这条是更早抓取的历史作品，公开数据可能偏旧。点「刷新公开数据」更新并生成一次诊断快照。</div>` : ''}
+      <div class="content-actions">
+        ${c.video_url ? `<a class="btn sm" href="${esc(c.video_url)}" target="_blank" rel="noopener">↗ 打开原视频</a>` : ''}
+        ${c.video_url ? `<button class="btn sm" data-action="refresh-public" data-id="${c.id}">↻ 刷新公开数据</button>` : ''}
+        <button class="btn sm" data-action="fill" data-id="${c.id}">回填后台数字</button>
+        <button class="btn sm danger" data-action="del-content" data-id="${c.id}">删除这条</button>
+      </div>
     </div>
-    ${c.latest_report ? reportHtml(c.latest_report, c.id) : '<div class="hint-strip" style="margin-bottom:10px">这条还没有数据诊断：回填一次后台数字（或导入时的公开数据快照）就会生成，之后再让 AI 做深度复盘。</div>'}
-    ${c.teardown ? teardownHtml(c.teardown, c.id) : `<div class="report-section"><h5>视频拆解（它在说什么、靠什么被记住）</h5>
-        <div style="font-size:12px;color:var(--sub);margin-bottom:8px">没有逐字稿时按标题/文案/互动结构推断；有逐字稿（下面贴进来或转写）会准得多。</div>
-        <button class="btn sm primary" data-action="teardown" data-id="${c.id}">✦ 拆解这条视频</button></div>`}
-    <div class="report-section"><h5>文案（自动抓取）</h5>
-      ${c.caption ? `<div style="font-size:13px;line-height:1.7;white-space:pre-wrap;margin-bottom:6px">${esc(c.caption)}</div>` : '<div style="font-size:12px;color:var(--muted)">没有文案</div>'}
-      ${(c.hashtags && c.hashtags.length) ? '' : ''}
-    </div>
-    <div class="report-section"><h5>口播逐字稿（可粘贴 / 转写，保存后 AI 复盘能定位到句子）</h5>
-      <textarea id="content-transcript" rows="9" placeholder="把视频里真正说的话贴进来；或点下面的「语音转写」自动出稿">${esc(c.transcript || '')}</textarea>
+    <div class="card">
+      <div class="card-head"><h3>口播逐字稿</h3><span class="tag ${c.transcript ? 'green' : 'amber'}">${c.transcript ? `已有 ${String(c.transcript).replace(/\s+/g, '').length} 字` : '还没有'}</span></div>
+      <div class="field-note">AI 复盘靠它定位到具体句子；贴进来或转写后点保存，会自动重跑诊断。</div>
+      <textarea id="content-transcript" rows="12" placeholder="把视频里真正说的话贴进来；或点下面的「语音转写」自动出稿">${esc(c.transcript || '')}</textarea>
       <div class="form-actions" style="flex-wrap:wrap">
         <button class="btn sm primary" data-action="save-transcript" data-id="${c.id}">保存逐字稿并深度复盘</button>
         <button class="btn sm" data-action="transcribe" data-id="${c.id}" ${asrReady ? '' : 'title="需在 Cloudflare 变量里配置 ASR_API_KEY"'}>${asrReady ? '🎙 语音转写口播' : '🎙 语音转写（未配置 ASR_API_KEY）'}</button>
-        <button class="btn sm" data-close>关闭</button>
       </div>
-      ${asrReady ? '' : '<div style="font-size:11px;color:var(--muted);margin-top:6px">要自动转写：在 Cloudflare 变量里加 ASR_API_KEY（OpenAI 兼容转写服务，如 Groq 免费 Whisper / 硅基流动 SenseVoice），可选 ASR_API_BASE、ASR_MODEL。不配也不影响粘贴。</div>'}
-    </div>`;
-  openDrawer(body);
+      ${asrReady ? '' : '<div class="field-note">要自动转写：在 Cloudflare 变量里加 ASR_API_KEY（OpenAI 兼容转写服务，如 Groq 免费 Whisper / 硅基流动 SenseVoice），可选 ASR_API_BASE、ASR_MODEL。不配也不影响粘贴。</div>'}
+      ${c.caption ? `<div class="report-section"><h5>平台文案（自动抓取）</h5><div class="caption-text">${nl2br(c.caption)}</div></div>` : ''}
+    </div>
+    <div class="card">
+      ${c.teardown ? teardownHtml(c.teardown, c.id) : `<div class="report-section"><h5>视频拆解（它在说什么、靠什么被记住）</h5>
+        <div class="field-note">没有逐字稿时按标题/文案/互动结构推断；有逐字稿会准得多。拆完会把可用的选题方向落回选题库候选。</div>
+        <button class="btn sm primary" data-action="teardown" data-id="${c.id}">✦ 拆解这条视频</button></div>`}
+    </div>
+  </div>`;
+  const right = `<div class="content-col">
+    <div class="card">
+      <div class="card-head"><h2>✦ AI 深度复盘</h2>${c.latest_report?.deep ? '<span class="tag green">已生成</span>' : ''}</div>
+      ${c.latest_report
+        ? deepHtml(c.latest_report.deep, c.id)
+        : `<div class="hint-strip">这条还没有诊断数据：先在左侧点「回填后台数字」（或「刷新公开数据」），系统先算规则诊断，再让 AI 做深度复盘。</div>`}
+    </div>
+    ${c.latest_report ? `<div class="card"><div class="card-head"><h2>规则诊断</h2><span class="tag">数据证据链 · 母体判定</span></div>${reportHtml(c.latest_report, '')}</div>` : ''}
+  </div>`;
+  return `<div class="content-page">${left}${right}</div>`;
 }
 
 async function runDeepDiagnose(id, quiet = false) {
@@ -1240,10 +1302,6 @@ async function runDeepDiagnose(id, quiet = false) {
     const r = await api(`contents/${id}/deep-diagnose`, { method: 'POST', body: JSON.stringify({}) });
     await load();
     if (!quiet) toast('AI 深度复盘已生成');
-    if (state.drawerContentId === id) {
-      const c = (state.data.contents || []).find(x => x.id === id);
-      if (c?.latest_report) openDrawer(`<div class="panel-head"><h2>诊断报告 · ${esc(c.title)}</h2><button class="close-btn" data-close>×</button></div>${reportHtml(c.latest_report, id)}`);
-    }
     return r.deep;
   } catch (e) {
     if (!quiet) toast(e.message);
@@ -1304,8 +1362,7 @@ function openFillModal(contentId) {
     try {
       const r = await api(`contents/${content.id}/snapshots`, { method: 'POST', body: JSON.stringify({ metrics }) });
       closeModal(); await load();
-      state.drawerContentId = content.id;
-      openDrawer(`<div class="panel-head"><h2>诊断报告 · ${esc(content.title)}</h2><button class="close-btn" data-close>×</button></div>${reportHtml(r.report, content.id)}`);
+      openContentDetail(content.id);
       toast('规则诊断已生成，AI 正在做深度复盘…');
       await runDeepDiagnose(content.id, true);
     } catch (e) { toast(e.message); }
@@ -1507,6 +1564,16 @@ document.addEventListener('click', async (e) => {
     openFillModal(first?.id);
   } else if (action === 'detail') await openDetail(id);
   else if (action === 'content-detail') openContentDrawer(id);
+  else if (action === 'back-view') { state.view = id || 'overview'; render(); try { window.scrollTo(0, 0); } catch {} }
+  else if (action === 'del-content') {
+    if (confirm('删除这条作品？它的回填快照、诊断报告会一起删掉，不能恢复（账号本身不受影响）。')) {
+      try {
+        await api('contents/' + id, { method: 'DELETE' });
+        if (state.contentId === id) { state.contentId = null; state.view = 'overview'; }
+        await load(); toast('已删除');
+      } catch (err) { toast(err.message); }
+    }
+  }
   else if (action === 'deep-diagnose') {
     el.disabled = true; const old = el.textContent; el.textContent = 'AI 复盘中…';
     await runDeepDiagnose(id, false);
@@ -1646,10 +1713,10 @@ document.addEventListener('click', async (e) => {
     const text = $('#content-transcript')?.value.trim();
     try {
       await api('contents/' + id, { method: 'PATCH', body: JSON.stringify({ transcript: text }) });
-      await load(); openContentDrawer(id);
-      toast('文案已保存，开始 AI 深度复盘');
+      await load();
+      toast('逐字稿已保存，开始 AI 深度复盘');
       await runDeepDiagnose(id, true);
-      if (state.drawerContentId === id) openContentDrawer(id);
+      if (state.view === 'content') render();
     } catch (err) { toast(err.message); }
   }
   else if (action === 'archive-tab') { state.archiveTab = id; state.view = 'archive'; render(); }
