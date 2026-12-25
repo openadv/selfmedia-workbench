@@ -1,7 +1,7 @@
 const $ = (s, root = document) => root.querySelector(s);
 const $$ = (s, root = document) => [...root.querySelectorAll(s)];
 // 界面版本：部署后在侧栏底部显示，用来确认浏览器加载的是不是最新前端（不是旧缓存）
-const APP_VERSION = '20261225e';
+const APP_VERSION = '20261226a';
 console.log('[workbench] app.js version', APP_VERSION);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const num = (n) => (n === null || n === undefined) ? '—' : Number(n).toLocaleString('zh-CN');
@@ -45,12 +45,13 @@ const state = {
 
 const VIEW_TITLES = {
   overview: ['账号总览', '导入视频文案 + 后台数字回填，按数据年龄做深度诊断'],
-  analysis: ['内容分析', '数据归因 · 为什么好/不好 · 定点改法 · 母体裂变'],
-  calendar: ['工作日历', '已发内容与创作计划按日期排布'],
-  pipeline: ['创作流水线', '选题 → 脚本方向 → 逐字稿 → 审稿 → 封面，全程带档案与判据'],
+  analysis: ['复盘中心', '只放 AI 深度复盘、爆款母体与账号基线，不再重复作品列表'],
+  calendar: ['发布日历', '待发/已发/待回填按日期排布，验收通过的选题自动进「待发」'],
+  pipeline: ['手动工作台', '需要逐句抠稿时才来：选题 → 方向 → 逐字稿 → 审稿 → 封面'],
   archive: ['素材与档案', '生活素材本、一级素材台账与判据内核'],
   settings: ['设置', '模型状态、诊断口径、五平台字段模板'],
-  topiclib: ['选题库', 'AI 自动选题 → 定方向 → 写逐字稿 → 做封面，你只确认与纠偏'],
+  benchmarks: ['对标账号', '别人的爆款库：拉公开互动、扒结构，给选题库供弹药（不是你的号）'],
+  topiclib: ['选题库', 'AI 出题 → 全自动流水线成稿 → 你只做验收与纠偏'],
   hotlist: ['热榜观察', 'ISAS 五家热榜 · 不当选题，只做对照物与压力测试'],
   today: ['今日', '待回填提醒与随手记'],
   topics: ['选题', '选题库与热榜观察'],
@@ -101,7 +102,9 @@ let draftLoopRunning = false;
 async function load() {
   state.data = await api('bootstrap');
   render();
-  if (state.data.pendingDrafts > 0 && !draftLoopRunning) finishDrafts(true);
+  // 有排队中的流水线任务就自动往前推（每次 tick 只做一个阶段，断点续跑）
+  const active = (state.data.runs || []).some(r => ['queued', 'running'].includes(r.status));
+  if (active && !driveRuns.running) driveRuns(true);
 }
 
 function deepHtml(deep, contentId) {
@@ -149,12 +152,15 @@ function reportHtml(report, contentId = '') {
   ).join('');
   const actions = (report.actions || []).length
     ? `<ol class="actions-list">${report.actions.map(a => `<li>${esc(a)}</li>`).join('')}</ol>`
-    : '<div style="color:var(--muted);font-size:12px">本窗口暂无需要执行的修改动作。</div>';
+    : '<div style="color:var(--muted);font-size:12px">这条没有足够数据给动作：先回填后台播放/完播/2s 跳出，或把逐字稿贴进抽屉再做一次深度复盘。</div>';
   const mother = report.mother || {};
+  const inter = (report.interaction || []).map(i => `<span class="chip ${i.status === 'good' ? 'good' : i.status === 'bad' ? 'bad' : ''}">${esc(i.text)}</span>`).join('');
+  const scopeLabel = report.baselineScope === 'window' ? '同窗口基线' : report.baselineScope === 'account' ? `账号内基线（${report.accountSamples || 0} 条）` : '样本不足';
   return `<div class="report">
-    <div class="report-head"><h4>${esc(report.headline)}</h4><span class="tag ${report.baselineReady ? 'blue' : 'amber'}">${esc(report.windowLabel)} · ${report.baselineReady ? '基线已启用' : '基线不足'}</span></div>
-    <div style="font-size:12px;color:var(--sub)">${esc(report.dataAgeText)}｜同平台同窗口历史样本 ${report.baselineSamples} 条</div>
+    <div class="report-head"><h4>${esc(report.headline)}</h4><span class="tag ${report.baselineReady ? 'blue' : 'amber'}">${esc(report.windowLabel)} · ${scopeLabel}</span></div>
+    <div style="font-size:12px;color:var(--sub)">${esc(report.dataAgeText)}｜同窗口历史样本 ${report.baselineSamples} 条${report.accountSamples ? `｜账号内作品 ${report.accountSamples} 条` : ''}</div>
     <div class="metric-chips">${chips || '<span class="chip">未填写指标</span>'}</div>
+    ${inter ? `<div class="report-section"><h5>互动结构（收藏 / 评论 / 转发 相对点赞）</h5><div class="metric-chips">${inter}</div></div>` : ''}
     ${funnel ? `<div class="report-section"><h5>转化漏斗</h5>${funnel}</div>` : ''}
     ${chains ? `<div class="report-section"><h5>数据证据链 · 好在哪 / 断在哪</h5>${chains}</div>` : ''}
     <div class="report-section"><h5>问题落在哪一步</h5>${issues}</div>
@@ -216,9 +222,50 @@ function renderOverview() {
     <div class="card"><div class="card-head"><h2>全平台作品</h2>${filter}</div>${contentRows(filtered)}</div>`;
 }
 
-// 「账号总览」里绑定账号、免登录抓作品列表，最近 1 周重点展示、历史折叠
+// 账号头像 / 资料（来自账号资料接口，认不出来就退回文字）
+function accountAvatar(a) {
+  const m = a.meta || {};
+  return m.avatar ? `<img src="${esc(m.avatar)}" alt="" style="width:34px;height:34px;border-radius:50%;object-fit:cover;flex:none">` : '';
+}
+function accountTitle(a) {
+  return `<h2 style="display:flex;align-items:center;gap:8px;min-width:0">${accountAvatar(a)}<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(a.nickname || a.home_url || '未命名账号')}</span></h2>`;
+}
+function accountMetaLine(a) {
+  const m = a.meta || {};
+  const bits = [];
+  if (m.followerCount !== null && m.followerCount !== undefined) bits.push(`粉丝 ${num(m.followerCount)}`);
+  if (m.totalFavorited !== null && m.totalFavorited !== undefined) bits.push(`获赞 ${num(m.totalFavorited)}`);
+  if (m.awemeCount !== null && m.awemeCount !== undefined) bits.push(`作品 ${num(m.awemeCount)} 条`);
+  if (m.uniqueId) bits.push(`抖音号 ${esc(m.uniqueId)}`);
+  return bits.join(' · ');
+}
+function workStatusTag(c, weekAgo) {
+  if (c.publish_at >= weekAgo) return '<span class="tag amber">待刷新</span>';
+  return '<span class="tag">历史</span>';
+}
+function accountWorksTable(list, highlight, weekAgo) {
+  const rows = list.map(c => {
+    const m = c.latest_snapshot?.metrics || {};
+    const like = c.public_stats?.likes ?? m.likes;
+    const fav = c.public_stats?.favorites ?? m.favorites;
+    const com = c.public_stats?.comments ?? m.comments;
+    const report = c.latest_report;
+    const status = report
+      ? (report.mother?.qualified ? '<span class="tag green">已入母体</span>' : '<span class="tag blue">已诊断</span>')
+      : workStatusTag(c, weekAgo);
+    return `<tr class="${highlight ? 'work-recent' : 'work-older'}" data-content="${c.id}">
+      <td class="title-cell"><button class="linkbtn" data-action="content-detail" data-id="${c.id}">${esc(c.title || '未命名视频')}</button></td>
+      <td>${shortTime(c.publish_at)}</td>
+      <td>${num(like)}</td><td>${num(fav)}</td><td>${num(com)}</td>
+      <td>${report ? esc(report.dataAgeText) : '—'}</td><td>${status}</td>
+    </tr>`;
+  }).join('');
+  return `<div class="table-wrap"><table><thead><tr><th>标题</th><th>发布时间</th><th>点赞</th><th>收藏</th><th>评论</th><th>数据年龄</th><th>状态</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+}
+
+// 「账号总览」只放我的账号（kind=mine）；对标账号在独立页面
 function renderAccounts() {
-  const accounts = state.data.accounts || [];
+  const accounts = (state.data.accounts || []).filter(a => (a.kind || 'mine') !== 'benchmark');
   const contents = state.data.contents || [];
   const nowIso = new Date().toISOString();
   const weekAgo = new Date(Date.now() - 7 * 86400000).toISOString();
@@ -229,52 +276,100 @@ function renderAccounts() {
     const older = works.filter(c => !(c.publish_at >= weekAgo))
       .sort((x, y) => (y.publish_at || '').localeCompare(x.publish_at || ''));
     const expanded = state.expandAccountWorks?.[a.id];
-    const workRows = (list, highlight) => list.map(c => {
-      const m = c.latest_snapshot?.metrics || c.public_stats || {};
-      const like = c.public_stats?.likes ?? m.likes;
-      const fav = c.public_stats?.favorites ?? m.favorites;
-      const com = c.public_stats?.comments ?? m.comments;
-      const age = c.latest_report ? c.latest_report.dataAgeText : (c.latest_snapshot ? `回填 ${c.latest_snapshot.data_age_minutes} 分钟` : '—');
-      const status = c.latest_report ? '<span class="tag blue">已诊断</span>' : (c.publish_at >= weekAgo ? '<span class="tag amber">待刷新</span>' : '<span class="tag">历史</span>');
-      return `<tr class="${highlight ? 'work-recent' : 'work-older'}" data-content="${c.id}">
-        <td class="title-cell"><button class="linkbtn" data-action="content-detail" data-id="${c.id}">${esc(c.title || '未命名视频')}</button></td>
-        <td>${shortTime(c.publish_at)}</td>
-        <td>${num(like)}</td><td>${num(fav)}</td><td>${num(com)}</td>
-        <td>${esc(age)}</td><td>${status}</td>
-      </tr>`;
-    }).join('');
+    const metaLine = accountMetaLine(a);
+    const needImport = !works.length || /作品列表|POST_LIST|抓不到/.test(a.last_error || '');
     const olderBlock = !older.length ? ''
       : (expanded
-        ? `<div style="font-size:11px;color:var(--sub);margin:8px 0 4px">更早作品（点开单条会按需刷新）</div>
-          <div class="table-wrap"><table><thead><tr><th>标题</th><th>发布时间</th><th>点赞</th><th>收藏</th><th>评论</th><th>数据年龄</th><th>状态</th></tr></thead><tbody>${workRows(older, false)}</tbody></table></div>`
+        ? `<div style="font-size:11px;color:var(--sub);margin:8px 0 4px">更早作品（点开单条会按需刷新）</div>${accountWorksTable(older, false, weekAgo)}`
         : `<button class="linkbtn" data-action="toggle-account-works" data-id="${a.id}">展开更早 ${older.length} 条 →</button>`);
     return `<div class="card acct-card">
-      <div class="card-head"><h2>📺 ${esc(a.nickname || a.home_url || '未命名账号')}</h2>
+      <div class="card-head">${accountTitle(a)}
         <span class="tag ${a.platform === 'douyin' ? 'purple' : 'blue'}">${esc(a.platform)}</span></div>
+      ${metaLine ? `<div class="acct-meta" style="margin-bottom:4px">${metaLine}</div>` : ''}
       <div class="acct-meta">
-        <span>抓取 ${num(a.fetch_limit || 30)} 条</span>
-        <span>最近更新：${a.last_fetched_at ? shortTime(a.last_fetched_at) : '尚未抓取'}</span>
-        ${a.last_error ? `<span class="acct-err">⚠ ${esc(a.last_error)}</span>` : ''}
+        <span>抓取上限 ${num(a.fetch_limit || 30)} 条</span>
+        <span>最近同步：${a.last_fetched_at ? shortTime(a.last_fetched_at) : '尚未同步'}</span>
       </div>
+      ${a.last_error ? `<div class="acct-err" style="margin-top:6px">⚠ ${esc(a.last_error)}</div>` : ''}
       <div class="form-actions" style="flex-wrap:wrap">
-        <button class="btn sm" data-action="refresh-account" data-id="${a.id}">↻ 刷新最近作品</button>
+        <button class="btn sm" data-action="refresh-account" data-id="${a.id}">↻ 同步账号</button>
+        <button class="btn sm" data-action="import-account" data-id="${a.id}">＋ 粘贴作品链接导入</button>
         <button class="btn sm" data-action="del-account" data-id="${a.id}">解绑</button>
       </div>
-      <div style="font-size:12px;color:var(--sub);margin:10px 0 6px"><b>最近 1 周（${recent.length}）</b> · 高亮展示，自动生成诊断快照</div>
-      ${recent.length ? `<div class="table-wrap"><table><thead><tr><th>标题</th><th>发布时间</th><th>点赞</th><th>收藏</th><th>评论</th><th>数据年龄</th><th>状态</th></tr></thead><tbody>${workRows(recent, true)}</tbody></table></div>` : '<div class="empty" style="padding:12px 0">最近 1 周还没有抓到新作品，点「刷新最近作品」按发布节奏更新</div>'}
+      ${needImport ? `<div class="hint-strip" style="margin-top:10px">抖音 2026-12 起给免登录作品列表加了签名校验，系统不再拿「推荐流」冒充你的作品。现在两条路：<b>① 在抖音里分享自己的作品 → 复制链接 → 点上面「粘贴作品链接导入」（可一次贴多条）</b>；② 在设置里配第三方数据接口（DOUYIN_API_BASE + DOUYIN_API_KEY）后点「同步账号」自动拉。账号昵称/粉丝/作品数已经通过公开资料接口拿到，不用手填。</div>` : ''}
+      <div style="font-size:12px;color:var(--sub);margin:10px 0 6px"><b>最近 1 周（${recent.length}）</b> · 高亮展示</div>
+      ${recent.length ? accountWorksTable(recent, true, weekAgo) : '<div class="empty" style="padding:12px 0">最近 1 周还没有作品，点「粘贴作品链接导入」或「同步账号」</div>'}
       ${olderBlock}
     </div>`;
   }).join('');
-  return `<div class="section-band"><h3>已绑定账号（免登录抓作品列表）</h3><button class="btn sm primary" data-action="bind-account">＋ 绑定账号</button></div>
-    ${accountCards || '<div class="card"><div class="empty"><div class="big">📺</div><b>还没绑定账号</b>贴账号主页链接（douyin.com/user/... 形式），系统按发布节奏自动拉最近作品；播放量仍需后台回填。</div></div>'}`;
+  return `<div class="section-band"><h3>我的账号（只绑定自己的号）</h3><button class="btn sm primary" data-action="bind-account" data-kind="mine">＋ 绑定我的账号</button></div>
+    ${accountCards || '<div class="card"><div class="empty"><div class="big">📺</div><b>还没绑定我的账号</b>贴主页链接即可（昵称/粉丝/作品数自动识别）。对标账号请去左侧「对标账号」单独添加。</div></div>'}`;
+}
+
+// 对标账号：别人的爆款库，给选题库供弹药，不进「我的账号」
+function renderBenchmarks() {
+  const accounts = (state.data.accounts || []).filter(a => a.kind === 'benchmark');
+  const contents = state.data.contents || [];
+  const cards = accounts.map(a => {
+    const works = contents.filter(c => c.account_id === a.id).sort((x, y) => (y.public_stats?.likes || 0) - (x.public_stats?.likes || 0));
+    const kws = String(a.keywords || '').split(/[,，、]/).map(s => s.trim()).filter(Boolean);
+    const metaLine = accountMetaLine(a);
+    const rows = works.slice(0, 10).map(c => `<tr data-content="${c.id}">
+      <td class="title-cell"><button class="linkbtn" data-action="content-detail" data-id="${c.id}">${esc(c.title || '未命名')}</button></td>
+      <td>${num(c.public_stats?.likes)}</td><td>${num(c.public_stats?.favorites)}</td><td>${num(c.public_stats?.comments)}</td>
+      <td>${shortTime(c.publish_at)}</td>
+      <td>${c.teardown ? '<span class="tag green">已拆解</span>' : '<span class="tag">未拆解</span>'}</td>
+    </tr>`).join('');
+    return `<div class="card acct-card">
+      <div class="card-head">${accountTitle(a)}<span class="tag pink">对标</span></div>
+      ${metaLine ? `<div class="acct-meta" style="margin-bottom:4px">${metaLine}</div>` : ''}
+      <div class="acct-meta"><span>已入库 ${works.length} 条爆款</span><span>最近同步：${a.last_fetched_at ? shortTime(a.last_fetched_at) : '尚未'}</span></div>
+      ${kws.length ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px">${kws.map(k => `<span class="tag purple">#${esc(k)}</span>`).join('')}</div>` : ''}
+      ${a.last_error ? `<div class="acct-err" style="margin-top:6px">⚠ ${esc(a.last_error)}</div>` : ''}
+      <div class="form-actions" style="flex-wrap:wrap;margin-top:10px">
+        <button class="btn sm primary" data-action="import-account" data-id="${a.id}">＋ 粘贴它的爆款链接</button>
+        <button class="btn sm" data-action="refresh-account" data-id="${a.id}">↻ 同步</button>
+        <button class="btn sm pink" data-action="keyword-topics">⚡ 用对标出题</button>
+        <button class="btn sm" data-action="del-account" data-id="${a.id}">移除</button>
+      </div>
+      ${works.length ? `<div style="font-size:12px;color:var(--sub);margin:12px 0 6px"><b>已入库爆款（按点赞排，点开可看预览/拆解）</b></div>
+        <div class="table-wrap"><table><thead><tr><th>标题</th><th>点赞</th><th>收藏</th><th>评论</th><th>发布</th><th>拆解</th></tr></thead><tbody>${rows}</tbody></table></div>`
+        : `<div class="empty" style="padding:14px 0">还没入库它的爆款：在抖音里复制几条它的近期爆款链接，点「粘贴它的爆款链接」一次贴进来（每行一条），系统自动抓标题/互动/文案，还能让 AI 拆解结构。</div>`}
+    </div>`;
+  }).join('');
+  return `<div class="section-band"><h3>对标账号（别人的爆款，用来扒结构）</h3><button class="btn sm primary pink" data-action="bind-account" data-kind="benchmark">＋ 添加对标账号</button></div>
+    <div class="import-hint">这里的账号<b>不会混进你的账号总览</b>。它们的作用：① 在「选题库 → ⚡ 关键词扒爆款」里当样本池，AI 扒它们的结构写你的原创稿；② 单条爆款可做「拆解」，把机制与可复用选题直接进选题库。</div>
+    ${cards || '<div class="card"><div class="empty"><div class="big">🎯</div><b>还没有对标账号</b>添加 1–3 个你想对标的号，再贴几条它的近期爆款链接进来。</div></div>'}`;
 }
 
 function renderAnalysis() {
-  const items = state.data.contents.filter(c => c.latest_report);
-  if (!items.length) return '<div class="card"><div class="empty"><div class="big">◎</div><b>还没有诊断报告</b>导入视频链接或回填一次后台数字，报告会立刻生成。</div></div>';
-  return items.map(c => `<div class="card"><div class="card-head"><h2>${esc(c.title)}</h2>
-    <div style="display:flex;gap:6px;flex-wrap:wrap"><button class="btn sm" data-action="content-detail" data-id="${c.id}">看文案 / 逐字稿</button><button class="btn sm" data-action="detail" data-id="${c.id}">查看时间轴</button></div></div>
-    ${reportHtml(c.latest_report, c.id)}</div>`).join('');
+  const items = (state.data.contents || []).filter(c => c.latest_report?.deep);
+  const mothers = (state.data.contents || []).filter(c => c.latest_report?.mother?.qualified);
+  const prefs = state.data.preferences || [];
+  const deepCards = items.slice(0, 12).map(c => `<div class="card"><div class="card-head"><h2>${esc(c.title)}</h2>
+    <div style="display:flex;gap:6px;flex-wrap:wrap"><button class="btn sm" data-action="content-detail" data-id="${c.id}">看视频/文案</button><button class="btn sm" data-action="detail" data-id="${c.id}">时间轴</button></div></div>
+    ${deepHtml(c.latest_report.deep, c.id)}</div>`).join('');
+  const motherRows = mothers.map(c => {
+    const m = c.latest_report.mother || {};
+    const d = c.latest_report.deep?.mother || {};
+    const splits = Array.isArray(d.splits) ? d.splits : [];
+    return `<div class="card"><div class="card-head"><h2>${esc(c.title)}</h2><span class="tag green">母体</span></div>
+      <div style="font-size:12px;color:var(--sub)">${esc(m.reason || '')}</div>
+      ${(d.reusable || []).length ? `<div style="margin-top:8px;font-size:12px"><b>可复用</b>：${d.reusable.map(x => esc(x)).join('；')}</div>` : ''}
+      ${splits.length ? `<div style="margin-top:8px"><div style="font-size:12px;color:var(--sub);margin-bottom:6px">已裂变 ${splits.length} 个新选题（去选题库点「全自动开工」就能写）</div>${splits.map(s => `<div class="topic-line"><b>${esc(s.title)}</b> ${esc(s.evidence || '')}</div>`).join('')}</div>` : ''}
+      ${c.latest_report.mother?.qualified && !splits.length ? `<div class="form-actions"><button class="btn sm primary" data-action="deep-diagnose" data-id="${c.id}">✦ 生成母体裂变</button></div>` : ''}
+    </div>`;
+  }).join('');
+  const prefRows = prefs.slice(0, 20).map(p => `<div class="note-item"><div><div class="txt">${esc(p.rule)}${p.replacement ? ` → <b>${esc(p.replacement)}</b>` : ''}</div>
+    <div class="meta">${esc(PREF_SCOPE_LABELS[p.scope] || p.scope)} · ${shortTime(p.created_at)}</div></div></div>`).join('');
+  return `<div class="hero-strip">
+      <div class="hero-stat"><div class="k">已做深度复盘</div><div class="v">${items.length}</div><div class="s">有 deep 报告的条数</div></div>
+      <div class="hero-stat"><div class="k">入母体</div><div class="v">${mothers.length}</div><div class="s">可裂变新选题</div></div>
+      <div class="hero-stat"><div class="k">已学到的纠偏记忆</div><div class="v">${prefs.length}</div><div class="s">写稿时自动生效</div></div>
+    </div>
+    ${deepCards || '<div class="card"><div class="empty"><div class="big">◎</div><b>还没有深度复盘</b>去「账号总览」点开任意一条作品 → 回填数据 → 生成深度复盘。</div></div>'}
+    ${mothers.length ? `<div class="section-band"><h3>爆款母体库</h3></div>${motherRows}` : ''}
+    <div class="card"><div class="card-head"><h3>已学到的偏好（AI 每次写稿都会读）</h3></div>${prefRows || '<div class="empty">还没有纠偏记录。在选题里改一次句、打回一次稿，这里就会多一条。</div>'}</div>`;
 }
 
 function quickNoteHtml(kindDefault = 'life') {
@@ -311,7 +406,7 @@ function renderMine() {
 }
 
 function renderCalendar() {
-  const { contents, projects } = state.data;
+  const { contents, projects, topics = [] } = state.data;
   const now = new Date();
   const y = now.getFullYear(), m = now.getMonth();
   const first = new Date(y, m, 1).getDay();
@@ -319,6 +414,8 @@ function renderCalendar() {
   const byDay = {};
   for (const c of contents) (byDay[dayOf(c.publish_at)] ||= []).push({ kind: 'published', title: c.title });
   for (const p of projects) (byDay[dayOf(p.updated_at)] ||= []).push({ kind: 'project', title: p.title });
+  // 流水线验收通过的选题 = 待发（落在验收当天）
+  for (const t of topics) if (t.confirmed) (byDay[dayOf(t.updated_at)] ||= []).push({ kind: 'todo', title: '待发 · ' + t.title });
   let cells = '';
   for (let i = 0; i < first; i++) cells += '<div class="cal-cell muted"></div>';
   for (let d = 1; d <= days; d++) {
@@ -328,9 +425,17 @@ function renderCalendar() {
     cells += `<div class="cal-cell ${isToday ? 'today' : ''}"><div class="d">${d}</div>${list.slice(0, 2).map(x => `<div class="cal-dot ${x.kind}" title="${esc(x.title)}">${esc(x.title.slice(0, 12))}</div>`).join('')}${list.length > 2 ? `<div class="cal-more">+${list.length - 2}</div>` : ''}</div>`;
   }
   const upcoming = projects.slice(0, 6).map(p => `<div class="note-item"><div><div class="txt"><b>${esc(p.title)}</b></div><div class="meta">阶段：${STAGES.find(s => s.key === p.stage)?.label || p.stage} · 更新于 ${shortTime(p.updated_at)}</div></div><button class="btn sm" data-action="open-project" data-id="${p.id}">继续</button></div>`).join('') || '<div class="empty">还没有创作项目</div>';
-  return `<div class="card"><div class="card-head"><h2>${y} 年 ${m + 1} 月</h2><span class="tag blue">已发 ${contents.length} · 创作中 ${projects.length}</span></div>
-    <div class="cal-grid"><div class="cal-head">日</div><div class="cal-head">一</div><div class="cal-head">二</div><div class="cal-head">三</div><div class="cal-head">四</div><div class="cal-head">五</div><div class="cal-head">六</div>${cells}</div></div>
-    <div class="card"><div class="card-head"><h3>创作项目</h3><button class="btn sm primary" data-action="new-project">＋ 新建项目</button></div>${upcoming}</div>`;
+  const todo = topics.filter(t => t.confirmed);
+  return `<div class="card"><div class="card-head"><h2>${y} 年 ${m + 1} 月</h2><span class="tag blue">已发 ${contents.length} · 待发 ${todo.length} · 创作中 ${projects.length}</span></div>
+    <div class="cal-grid"><div class="cal-head">日</div><div class="cal-head">一</div><div class="cal-head">二</div><div class="cal-head">三</div><div class="cal-head">四</div><div class="cal-head">五</div><div class="cal-head">六</div>${cells}</div>
+    <div style="display:flex;gap:12px;font-size:11px;color:var(--sub);margin-top:8px"><span>● 已发</span><span>◆ 待发（验收通过）</span><span>○ 创作中</span></div></div>
+  <div class="card"><div class="card-head"><h3>待发清单（验收通过的成稿，${todo.length}）</h3></div>
+    ${todo.length ? todo.map(t => `<div class="note-item"><div><div class="txt"><button class="linkbtn" data-action="open-topic" data-id="${t.id}">${esc(t.title)}</button></div>
+      <div class="meta">${esc((TOPIC_SOURCE_LABELS[t.source] || t.source))} · 验收于 ${shortTime(t.updated_at)} · ${String(t.script || '').replace(/\s+/g, '').length} 字</div></div>
+      <button class="btn sm" data-action="open-topic" data-id="${t.id}">看稿 / 改</button></div>`).join('')
+      : '<div class="empty">还没有待发成稿：去「选题库」点「⚡ 一键全自动成稿」，验收通过的会出现在这里。</div>'}
+  </div>
+  <div class="card"><div class="card-head"><h3>创作项目</h3><button class="btn sm primary" data-action="new-project">＋ 新建项目</button></div>${upcoming}</div>`;
 }
 
 function notesList(kind) {
@@ -345,7 +450,12 @@ function renderArchive() {
   const bar = `<div class="sub-tabs">${tabs.map(([k, l]) => `<button class="sub-tab ${state.archiveTab === k ? 'active' : ''}" data-action="archive-tab" data-id="${k}">${l}</button>`).join('')}</div>`;
   if (state.archiveTab === 'profile') {
     const p = state.data.profile;
-    return bar + `<div class="card"><h3>判据内核（三门槛 / 九条软检查 / 三级素材）</h3>
+    const fpEmpty = !p.fingerprint || p.fingerprint.startsWith('口头语、方言句式');
+    const corpusEmpty = !p.corpus || p.corpus.startsWith('（在此粘贴');
+    const voiceHint = (fpEmpty || corpusEmpty)
+      ? `<div class="issue"><b>${fpEmpty && corpusEmpty ? '语言指纹和原文语料还没填，AI 现在只能守判据，认不出你的口吻' : fpEmpty ? '语言指纹还没填，AI 不知道你的口头语和禁用词' : '原文语料还没贴，AI 没东西可比「像不像你」'}</b><p>这两格是工作台「认识你」的地方，每次写稿/审稿都会原文带进提示词。最省事的填法：① 语言指纹写 3–5 条你常说的口头语、固定收尾、绝不会说出口的词；② 原文语料贴 2–4 篇你自己真实说过的逐字稿（手机语音转文字直接粘，一字不改；有改后稿就「原文 / 改后」成对贴）。填完点下面「保存档案」，下一条稿立即生效。</p></div>`
+      : '';
+    return bar + voiceHint + `<div class="card"><h3>判据内核（三门槛 / 九条软检查 / 三级素材）</h3>
       <div class="field"><textarea id="pf-criteria" rows="12">${esc(p.criteria)}</textarea></div>
       <div class="form-actions"><button class="btn sm" data-action="reset-criteria">恢复内置判据</button><button class="btn primary sm" data-action="save-profile">保存档案</button></div></div>
       <div class="card"><h3>档案信息</h3><div class="field"><label>我是谁 / 账号两条线 / 在愁什么</label><textarea id="pf-about" rows="4">${esc(p.about)}</textarea></div>
@@ -500,10 +610,11 @@ const HOT_VERDICT_LABELS = {
   fit: '可做候选', reference: '仅参考', skipped: '没跟', pooled: '已入选题库', unscreened: '未筛选'
 };
 
-function draftBadge(t) {
+function draftBadge(t, hasRun) {
   if (t.draft_status === 'ready') return '<span class="tag green">成稿已就绪</span>';
   if (t.draft_status === 'failed') return '<span class="tag amber">成稿待重试</span>';
-  return '<span class="tag blue">AI 成稿中…</span>';
+  if (hasRun) return '<span class="tag blue">AI 成稿中…</span>';
+  return '<span class="tag">未跑流水线</span>';
 }
 const snippet = (s, n = 110) => {
   const clean = String(s || '').replace(/\s+/g, ' ').trim();
@@ -627,6 +738,103 @@ function getCoverSpec(scope) {
   };
 }
 
+const PIPE_STAGES = [['gather', '装配素材'], ['research', '对标研究'], ['angle', '定方向'], ['script', '写逐字稿'], ['critique', '门槛审稿'], ['revise', '打回重写'], ['package', '发布包'], ['done', '待验收']];
+const PIPE_STAGE_LABEL = Object.fromEntries(PIPE_STAGES);
+function runForTopic(tid) {
+  const rs = (state.data.runs || []).filter(r => r.topic_id === tid);
+  return rs.find(r => ['queued', 'running', 'awaiting_review'].includes(r.status)) || rs[0] || null;
+}
+function runBadge(r) {
+  if (!r) return '';
+  if (r.status === 'awaiting_review') return '<span class="tag green">成稿待验收</span>';
+  if (r.status === 'approved') return '<span class="tag blue">已验收</span>';
+  if (r.status === 'failed') return '<span class="tag red">流水线卡住</span>';
+  return `<span class="tag amber">流水线 · ${esc(PIPE_STAGE_LABEL[r.stage] || r.stage)}</span>`;
+}
+function runStepsHtml(run) {
+  const cur = PIPE_STAGES.findIndex(([k]) => k === run.stage);
+  const idx = run.stage === 'done' ? PIPE_STAGES.length : cur;
+  return `<div class="run-steps">${PIPE_STAGES.map(([k, label], i) => {
+    const cls = i < idx ? 'done' : i === idx ? 'now' : '';
+    return `<div class="run-step ${cls}"><span class="n">${i + 1}</span>${esc(label)}</div>`;
+  }).join('')}</div>`;
+}
+async function driveRuns(silent = true) {
+  if (driveRuns.running) return;
+  driveRuns.running = true;
+  try {
+    for (let i = 0; i < 60; i++) {
+      const res = await api('pipeline/tick', { method: 'POST', body: JSON.stringify({}) });
+      if (!res.run) break;
+      const last = res.run.state?.log?.[res.run.state.log.length - 1];
+      if (res.run.status === 'awaiting_review' || res.run.status === 'failed') {
+        if (!silent) toast(res.run.status === 'awaiting_review' ? '一条成稿已跑完，等你验收' : `流水线卡住：${last?.note || '未知原因'}`);
+      }
+      if (!silent && res.run.status === 'running') {
+        // 轻提示当前阶段
+        const tip = document.querySelector('[data-run-tip]');
+        if (tip) tip.textContent = `${PIPE_STAGE_LABEL[res.run.stage] || res.run.stage}…`;
+      }
+      if (!res.active) break;
+      await new Promise(r => setTimeout(r, 250));
+    }
+  } catch (e) {
+    if (!silent) toast('流水线中断：' + e.message);
+  } finally {
+    driveRuns.running = false;
+    try { await load(); } catch {}
+    if (state.view === 'topiclib') render();
+  }
+}
+async function openRunModal(runId) {
+  try {
+    const r = await api('pipeline/status');
+    state.data.runs = r.runs || [];
+  } catch {}
+  const run = (state.data.runs || []).find(x => x.id === runId);
+  if (!run) return toast('这条流水线记录不存在了');
+  const topic = (state.data.topics || []).find(t => t.id === run.topic_id) || {};
+  const a = run.state?.artifacts || {};
+  const log = run.state?.log || [];
+  const footer = run.status === 'awaiting_review'
+    ? `<div class="field" style="margin-top:10px"><label>打回哪一层（选「只调说话方式」会直接重写逐字稿；选方向会重算方向与稿）</label>
+         <select id="run-level"><option value="voice">只调说话方式 / 局部重写</option><option value="angle">方向要变（重算方向+逐字稿）</option><option value="topic">连对标研究一起重来</option></select></div>
+       <div class="field" style="margin-top:8px"><label>打回意见（选填，会记进长期偏好）</label><textarea id="run-feedback" rows="2" placeholder="比如：第一句还是像报幕，直接扔我那天的真实数字"></textarea></div>
+       <div class="form-actions"><button class="btn" data-close>先放着</button><button class="btn" data-action="reject-run" data-id="${run.id}">打回重跑</button><button class="btn primary" data-action="accept-run" data-id="${run.id}">✓ 验收通过（写入成稿）</button></div>`
+    : run.status === 'failed'
+      ? `<div class="form-actions"><button class="btn" data-close>关闭</button><button class="btn primary" data-action="run-retry" data-id="${run.id}">重试这一步</button></div>`
+      : run.status === 'approved'
+        ? `<div class="form-actions"><button class="btn" data-close>关闭</button></div>`
+        : `<div class="form-actions"><button class="btn" data-close>后台继续跑</button></div>`;
+  const crit = a.critique || {};
+  const gateRow = (label, g) => `<span class="chip ${g?.pass ? 'good' : 'bad'}">${label} ${g?.pass ? '过' : '不过'}${g?.evidence ? '：' + esc(snippet(g.evidence, 44)) : ''}</span>`;
+  const critHtml = crit.score !== undefined ? `<div class="report-section"><h5>审稿门槛（第 ${crit.round || 1} 轮 · ${crit.score} 分 · ${crit.pass ? '通过' : '未过线'}）</h5>
+    <div class="metric-chips">${gateRow('有动作', crit.gates?.action)}${gateRow('有能带走的', crit.gates?.takeaway)}${gateRow('有独有判断', crit.gates?.unique)}</div>
+    ${crit.summary ? `<div class="deep-item" style="margin-top:8px">${esc(crit.summary)}</div>` : ''}
+    ${(crit.rules?.issues || []).length ? `<div class="deep-item" style="margin-top:6px"><b>硬规则预检</b>${crit.rules.issues.map(i => `<div>· ${esc(i.msg)}</div>`).join('')}</div>` : ''}
+    ${(crit.verdicts || []).length ? `<div class="deep-item" style="margin-top:6px"><b>最该改的三处</b>${crit.verdicts.map(v => `<div>· 原句「${esc(v.quote || '')}」→ ${esc(v.why || '')}（${esc(v.direction || '')}）</div>`).join('')}</div>` : ''}
+  </div>` : '';
+  const pk = a.package || {};
+  const pkHtml = (pk.titles?.length || pk.summary) ? `<div class="report-section"><h5>发布包（验收后直接用）</h5>
+    ${pk.titles?.length ? `<div class="deep-item"><b>标题候选</b>${pk.titles.map(t => `<div>· ${esc(t)}</div>`).join('')}</div>` : ''}
+    ${pk.summary ? `<div class="deep-item"><b>发布文案</b><div>${esc(pk.summary)}</div></div>` : ''}
+    ${pk.tags?.length ? `<div class="deep-item"><b>话题</b>${pk.tags.map(t => `<span class="tag">#${esc(t)}</span>`).join(' ')}</div>` : ''}
+    ${pk.pinned_comment ? `<div class="deep-item"><b>置顶评论</b><div>${esc(pk.pinned_comment)}</div></div>` : ''}
+    ${pk.publish_time_hint ? `<div class="deep-item"><b>发布时间</b><div>${esc(pk.publish_time_hint)}</div></div>` : ''}
+    ${pk.cover_notes ? `<div class="deep-item"><b>封面</b><div>${esc(pk.cover_notes)}</div></div>` : ''}
+  </div>` : '';
+  const hist = (a.history || []).length > 1 ? `<div class="report-section"><h5>重写轨迹</h5>${a.history.map(h => `<div class="deep-item">第 ${h.round} 轮：${h.score !== undefined ? h.score + ' 分 · ' : ''}${h.pass ? '通过' : (h.score !== undefined ? '未过' : '初稿')} · ${String(h.script || '').replace(/\s+/g, '').length} 字</div>`).join('')}</div>` : '';
+  openModal(`<div class="panel-head"><h2>流水线验收 · ${esc(topic.title || '')}</h2><button class="close-btn" data-close>×</button></div>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px">${runBadge(run)}<span class="tag">第 ${run.round} 轮</span>${a.score ? `<span class="tag purple">自检 ${a.score} 分</span>` : ''}</div>
+    ${runStepsHtml(run)}
+    ${a.research ? `<div class="report-section"><h5>对标研究（动笔前看的）</h5><div style="white-space:pre-wrap;font-size:13px">${esc(a.research)}</div></div>` : ''}
+    ${a.angle ? `<div class="report-section"><h5>创作方向</h5><div style="white-space:pre-wrap;font-size:13px">${esc(a.angle)}</div></div>` : ''}
+    ${a.script ? `<div class="report-section"><h5>逐字稿 <span style="font-size:11px;color:var(--muted)">${String(a.script).replace(/\s+/g, '').length} 字 · 约 ${Math.round(String(a.script).replace(/\s+/g, '').length / 4.7)} 秒</span></h5><div style="white-space:pre-wrap;font-size:14px;line-height:1.8">${esc(a.script)}</div></div>` : ''}
+    ${critHtml}${pkHtml}${hist}
+    ${log.length ? `<div class="report-section"><h5>运行日志</h5><div style="font-size:11px;color:var(--sub);max-height:120px;overflow:auto">${log.map(l => `<div>${l.ok ? '✓' : '✗'} ${esc(PIPE_STAGE_LABEL[l.stage] || l.stage)}：${esc(l.note || '')}</div>`).join('')}</div></div>` : ''}
+    ${footer}`);
+}
+
 function renderTopicLib() {
   const topics = state.data.topics || [];
   const hotlist = state.data.hotlist || { items: [] };
@@ -635,6 +843,9 @@ function renderTopicLib() {
   const pending = topics.filter(t => t.status === 'pooled').length;
   const used = topics.filter(t => t.status === 'used').length;
   const ready = topics.filter(t => t.draft_status === 'ready').length;
+  const runs = state.data.runs || [];
+  const waiting = runs.filter(r => r.status === 'awaiting_review').length;
+  const running = runs.filter(r => ['queued', 'running'].includes(r.status)).length;
   const filters = [
     ['all', '全部'], ['mother', '母体裂变'], ['dialogue', '对话选题'],
     ['material', '生活素材'], ['hot', '热榜观察'], ['keyword', '关键词爆款'], ['used', '已转创作']
@@ -651,10 +862,11 @@ function renderTopicLib() {
   const rows = list.map(t => {
     const chars = String(t.script || '').replace(/\s+/g, '').length;
     const seconds = Math.round(chars / 4.7);
+    const run = runForTopic(t.id);
     return `<div class="topic-card" data-action="open-topic" data-id="${t.id}" style="cursor:pointer">
     <div class="topic-top"><div class="topic-title">${esc(t.title)}</div>
       <div style="display:flex;gap:6px;flex-wrap:wrap">
-        ${draftBadge(t)}
+        ${run ? runBadge(run) : draftBadge(t, runs.some(r => r.topic_id === t.id))}
         <span class="tag" style="background:rgba(255,255,255,.05);color:var(--sub)">${esc(t.category || '未分类')}</span>
         <span class="tag ${srcColor(t.source)}">${esc(TOPIC_SOURCE_LABELS[t.source] || t.source)}</span>
         ${t.confirmed ? '<span class="tag green">已确认</span>' : ''}
@@ -666,25 +878,30 @@ function renderTopicLib() {
     ${t.script ? `<div class="topic-line"><b>逐字稿</b>${esc(snippet(t.script, 140))}<span style="color:var(--muted)"> · ${chars} 字 / 约 ${seconds} 秒</span></div>` : ''}
     ${t.draft_error ? `<div class="topic-line" style="color:var(--amber)"><b>生成失败</b>${esc(t.draft_error)}</div>` : ''}
     <div class="topic-actions">
-      <button class="btn sm primary" data-action="open-topic" data-id="${t.id}">确认 / 纠偏这条</button>
+      ${run && run.status === 'awaiting_review'
+        ? `<button class="btn sm primary" data-action="open-run" data-id="${run.id}">👀 验收成稿（${run.state?.artifacts?.score || 0} 分）</button>`
+        : `<button class="btn sm primary" data-action="run-topic" data-id="${t.id}">${run ? '查看流水线' : '▶ 全自动成稿'}</button>`}
+      <button class="btn sm" data-action="open-topic" data-id="${t.id}">改题 / 看稿</button>
       ${t.status === 'used' ? `<button class="btn sm" data-action="open-project" data-id="${t.project_id}">继续创作</button>`
-        : `<button class="btn sm" data-action="start-topic" data-id="${t.id}">用这条开始创作 →</button>`}
-      <button class="btn sm" data-action="redraft-topic" data-id="${t.id}">重新生成</button>
+        : `<button class="btn sm" data-action="start-topic" data-id="${t.id}">进手动工作台 →</button>`}
+      ${run ? `<button class="btn sm" data-action="open-run" data-id="${run.id}">流水线详情</button>` : ''}
       <button class="btn sm danger" data-action="del-topic" data-id="${t.id}">删除</button>
     </div>
   </div>`;
   }).join('') || `<div class="empty"><div class="big">❖</div><b>选题库还是空的</b>
     点「✦ AI 生成选题与成稿」按档案/素材/热榜筛；或点「⚡ 关键词扒爆款」，免登录抓爆款参考库近一周高互动作品、扒结构写原创成稿。</div>`;
 
+  const queueable = topics.filter(t => t.draft_status !== 'ready' && !t.confirmed
+    && !runs.some(r => r.topic_id === t.id && ['queued', 'running', 'awaiting_review'].includes(r.status))).length;
   return `<div class="hero-strip">
     <div class="hero-stat"><div class="k">选题库总数</div><div class="v">${num(topics.length)}</div><div class="s">AI 主动筛出 + 母体裂变</div></div>
     <div class="hero-stat"><div class="k">成稿已就绪</div><div class="v">${num(ready)}</div><div class="s">点开即可看方向与逐字稿</div></div>
-    <div class="hero-stat"><div class="k">已转创作</div><div class="v">${num(used)}</div><div class="s">已挂进创作流水线</div></div>
+    <div class="hero-stat"><div class="k">待你验收</div><div class="v">${num(waiting)}</div><div class="s">验收通过才写回选题/日历</div></div>
     <div class="hero-stat"><div class="k">主动没跟</div><div class="v">${num(skipped.length)}</div><div class="s">攒久了就是判断档案</div></div>
   </div>
-  ${pending ? `<div class="issue"><b>还有 ${pending} 条选题在排队成稿</b><p>AI 正逐条补写创作方向与逐字稿，点「补齐全部成稿」可继续；不用手动出题。</p></div>` : ''}
-  <div class="card"><div class="card-head"><h2>选题库 · 每条自带完整成稿</h2>
-    <button class="btn sm pink" data-action="keyword-topics">⚡ 关键词扒爆款</button></div>
+  ${(waiting || running) ? `<div class="issue"><b>${waiting ? `${waiting} 条成稿待你验收` : ''}${waiting && running ? ' · ' : ''}${running ? `${running} 条流水线正在跑` : ''}</b><p>${running ? '流水线自己在「对标研究 → 方向 → 逐字稿 → 门槛审稿 → 打回重写 → 发布包」里往下走，你不用盯；' : ''}${waiting ? '点卡片上的「👀 验收成稿」看完整成稿与自检分，通过或打回。' : ''}</p></div>` : ''}
+  <div class="card"><div class="card-head"><h2>选题库 · 每条由流水线自动成稿</h2>
+    <div style="display:flex;gap:6px"><button class="btn sm" data-action="pipeline-auto">⚡ 一键全自动（可排 ${queueable} 条）</button><button class="btn sm pink" data-action="keyword-topics">关键词扒爆款</button></div></div>
     <div class="sub-tabs">${filters.map(([k, l]) => `<button class="sub-tab ${state.topicFilter === k ? 'active' : ''}" data-action="topic-filter" data-id="${k}">${l}</button>`).join('')}</div>
     <div class="sub-tabs" style="margin-top:6px">${catTabs}</div>
     ${rows}
@@ -760,7 +977,8 @@ function renderTopActions() {
     overview: '<button class="btn" data-action="add-content">＋ 导入视频 / 文案</button><button class="btn" data-action="bind-account">＋ 绑定账号</button><button class="btn primary" data-action="fill">回填后台数字</button>',
     analysis: '<button class="btn primary" data-action="fill">回填数据</button>',
     calendar: '<button class="btn primary" data-action="new-project">＋ 新建创作</button>',
-    topiclib: '<button class="btn" data-action="mother-topics">✦ 从母体裂变</button><button class="btn" data-action="auto-topics">✦ AI 生成选题与成稿</button><button class="btn primary" data-action="draft-pending">补齐全部成稿</button>',
+    benchmarks: '<button class="btn primary pink" data-action="bind-account" data-kind="benchmark">＋ 添加对标账号</button>',
+    topiclib: '<button class="btn" data-action="auto-topics">✦ AI 出题</button><button class="btn primary" data-action="pipeline-auto">⚡ 一键全自动成稿</button>',
     hotlist: '<button class="btn" data-action="refresh-hotlist">刷新热榜</button><button class="btn primary" data-action="screen-hotlist">AI 筛选选题</button>',
     pipeline: '<button class="btn primary" data-action="new-project">＋ 新建创作</button>',
     archive: '<button class="btn primary" data-action="archive-tab" data-id="life">＋ 记一条素材</button>',
@@ -801,7 +1019,7 @@ function renderInner() {
   renderTopActions();
   const root = $('#view-root');
   root.innerHTML = ({
-    overview: renderOverview, analysis: renderAnalysis, calendar: renderCalendar,
+    overview: renderOverview, benchmarks: renderBenchmarks, analysis: renderAnalysis, calendar: renderCalendar,
     topiclib: renderTopicLib, hotlist: renderHotlist,
     pipeline: renderPipeline, archive: renderArchive, settings: renderSettings,
     today: renderToday, topics: renderTopics, materials: renderMaterials, mine: renderMine
@@ -844,8 +1062,8 @@ function openAddModal() {
   };
 }
 
-function openBindAccountModal() {
-  // 平台列表兼容数组 / 对象 / 缺失，任何数据形状都不能让「点绑定账号」打不开弹窗
+function openBindAccountModal(kind = 'mine') {
+  const isBench = kind === 'benchmark';
   const rawPlatforms = state.data?.platforms;
   const platformList = Array.isArray(rawPlatforms)
     ? rawPlatforms
@@ -854,15 +1072,20 @@ function openBindAccountModal() {
     .filter(p => p && p.id && p.id !== 'douyin')
     .map(p => `<option value="${esc(p.id)}">${esc(p.name || p.id)}</option>`)
     .join('');
-  openModal(`<div class="panel-head"><h2>绑定账号 · 自动抓作品列表</h2><button class="close-btn" data-close>×</button></div>
-    <div class="import-hint">✓ 免登录直采：贴账号主页链接（douyin.com/user/MS4wLjABAAAA...），系统按你设的抓取条数拉最近作品，最近 1 周自动生成诊断快照；更早的历史作品只存档，点开单条才按需刷新。播放量公开接口拿不到，仍需后台回填。</div>
-    <div class="field"><label>账号名称（可选，留空自动取）</label><input id="ba-nickname" placeholder="比如：我的主账号 / 某领域爆款号"></div>
-    <div class="form-grid" style="margin-top:12px"><div class="field"><label>平台</label><select id="ba-platform"><option value="douyin">抖音（支持自动抓作品列表）</option>${platformOpts}</select></div>
-    <div class="field"><label>抓取条数（接口允许 1–60，默认 30）</label><input id="ba-limit" type="number" min="1" max="60" value="30"></div></div>
-    <div class="field" style="margin-top:12px"><label>账号主页链接 / sec_uid</label><input id="ba-url" placeholder="粘贴 douyin.com/user/... 主页链接"></div>
-    <div class="field" style="margin-top:12px"><label>爆款参考关键词（可选，逗号分隔）</label><input id="ba-keywords" placeholder="比如：自媒体,生活,副业">
-      <div style="font-size:11px;color:var(--sub);margin-top:4px">填了关键词的账号会进「爆款参考库」，在选题库点「⚡ 关键词扒爆款」时会优先抓它们近一周的高互动作品</div></div>
-    <div class="form-actions"><button class="btn" data-close>取消</button><button class="btn primary" id="ba-save">绑定并抓取 →</button></div>`);
+  openModal(`<div class="panel-head"><h2>${isBench ? '添加对标账号' : '绑定我的账号'}</h2><button class="close-btn" data-close>×</button></div>
+    <div class="import-hint">${isBench
+      ? '填<b>别人的号</b>：昵称/粉丝/作品数会自动读出来。抖音已给免登录作品列表加签名校验，所以爆款作品请用卡片里的「粘贴它的爆款链接」补进来（一次可贴多条），系统会抓标题、文案、点赞/收藏/评论用于扒结构。'
+      : '填<b>你自己的号</b>：贴主页链接即可，昵称/粉丝/作品数/头像自动识别，不用手填。作品列表同样受抖音签名限制，绑定后可用「粘贴作品链接导入」一次贴多条自己的作品链接。'}</div>
+    <div class="form-grid" style="margin-top:12px">
+      <div class="field"><label>平台</label><select id="ba-platform"><option value="douyin">抖音</option>${platformOpts}</select></div>
+      <div class="field"><label>抓取上限（1–60）</label><input id="ba-limit" type="number" min="1" max="60" value="30"></div>
+    </div>
+    <div class="field" style="margin-top:12px"><label>账号主页链接 / sec_uid</label><input id="ba-url" placeholder="粘贴 douyin.com/user/MS4wLjABAAAA... 主页链接"></div>
+    <div class="field" style="margin-top:12px"><label>账号名称（可不填，系统会从账号资料自动取真名）</label><input id="ba-nickname" placeholder="留空自动取"></div>
+    ${isBench
+      ? `<div class="field" style="margin-top:12px"><label>对标关键词（可选，逗号分隔）</label><input id="ba-keywords" placeholder="比如：自媒体,生活记录,副业"><div style="font-size:11px;color:var(--sub);margin-top:4px">「关键词扒爆款」会优先命中关键词相同的对标账号作样本</div></div>`
+      : `<input type="hidden" id="ba-keywords" value="">`}
+    <div class="form-actions"><button class="btn" data-close>取消</button><button class="btn primary" id="ba-save">${isBench ? '添加并读取资料 →' : '绑定并读取资料 →'}</button></div>`);
   $('#ba-save').onclick = async () => {
     const el = $('#ba-save'); el.disabled = true; const old = el.textContent; el.textContent = '保存中…';
     const payload = {
@@ -870,34 +1093,58 @@ function openBindAccountModal() {
       nickname: $('#ba-nickname').value.trim(),
       url: $('#ba-url').value.trim(),
       keywords: $('#ba-keywords').value.trim(),
+      kind,
       fetch_limit: Number($('#ba-limit').value) || 30
     };
+    if (!payload.url) { el.disabled = false; el.textContent = old; return toast('先粘贴账号主页链接'); }
     try {
-      // 两步走：先保存（立刻有反馈），再单独抓取（即使慢也不会像「点了没反应」）
       const saved = await api('accounts', { method: 'POST', body: JSON.stringify({ ...payload, defer_fetch: true }) });
       const acctId = saved.account?.id;
       closeModal(); await load();
-      toast('账号已保存，正在抓取最近作品…');
+      toast('已保存，正在读取账号资料…');
       if (!acctId) return;
-      el.textContent = '抓取中…';
       const r = await api(`accounts/${acctId}/refresh`, { method: 'POST', body: JSON.stringify({}) });
       await load();
-      toast(`抓取完成：共 ${r.works || 0} 条，新增 ${r.created || 0}、刷新 ${r.refreshed || 0}${r.snapshotted ? `，生成 ${r.snapshotted} 条诊断快照` : ''}`);
+      const acc = (state.data.accounts || []).find(a => a.id === acctId);
+      const nm = acc?.nickname || payload.nickname || '账号';
+      if (r.ok) toast(`「${nm}」资料已更新，抓到 ${r.works || 0} 条作品（新增 ${r.created || 0}）`);
+      else toast(`「${nm}」已保存。${r.reason || '作品列表暂不可用'}（可用卡片里的「粘贴作品链接导入」补作品）`);
     } catch (e) {
-      toast('绑定/抓取失败：' + (e.message || e));
+      toast('绑定失败：' + (e.message || e));
       try { await load(); } catch {}
     } finally { el.disabled = false; el.textContent = old; }
   };
 }
 
+function openImportLinksModal(accountId) {
+  const acc = (state.data.accounts || []).find(a => a.id === accountId);
+  if (!acc) return;
+  const isBench = acc.kind === 'benchmark';
+  openModal(`<div class="panel-head"><h2>${isBench ? '粘贴对标爆款链接' : '粘贴我的作品链接'} · ${esc(acc.nickname || acc.home_url || '')}</h2><button class="close-btn" data-close>×</button></div>
+    <div class="import-hint">在抖音里点开视频 → 分享 → 复制链接，一行贴一条（支持 v.douyin.com 短链 / www.douyin.com/video/数字）。系统逐条抓标题、文案、点赞/收藏/评论、封面与视频直链，并挂到这个账号下。</div>
+    <div class="field" style="margin-top:10px"><textarea id="imp-text" rows="8" placeholder="https://v.douyin.com/xxxxx/&#10;https://www.douyin.com/video/7xxxxxxxxxxxxxxxx"></textarea></div>
+    <div class="form-actions"><button class="btn" data-close>取消</button><button class="btn primary" id="imp-save">开始导入 →</button></div>`);
+  $('#imp-save').onclick = async () => {
+    const text = $('#imp-text').value.trim();
+    if (!text) return toast('先粘贴链接');
+    const el = $('#imp-save'); el.disabled = true; const old = el.textContent; el.textContent = '逐条抓取中…';
+    try {
+      const r = await api(`accounts/${accountId}/import`, { method: 'POST', body: JSON.stringify({ text }) });
+      closeModal(); await load();
+      toast(`导入完成：共 ${r.total} 条链接，入库 ${r.created || 0} 条新增 / ${r.refreshed || 0} 条更新${r.failed?.length ? `，${r.failed.length} 条失败` : ''}`);
+    } catch (e) { toast(e.message); }
+    finally { el.disabled = false; el.textContent = old; }
+  };
+}
+
 function openKeywordModal() {
   const categories = state.data.topicCategories || ['生活', '时政', '科技', '财经', '知识', '美食', '情感', '方法论', '其他'];
-  const libs = (state.data.accounts || []).filter(a => (a.keywords || '').trim());
+  const libs = (state.data.accounts || []).filter(a => a.kind === 'benchmark');
   const libHint = libs.length
-    ? `已绑定 ${libs.length} 个爆款参考库：${libs.map(l => esc(l.nickname || l.home_url)).join('、')}。会先匹配关键词、抓它们近一周的高互动作品再扒结构。`
-    : '还没绑定爆款参考库：可先去「账号总览 → 绑定账号」填 1–3 个领域爆款账号并勾选关键词，否则只能用你这次输入的关键词临时抓。';
+    ? `已添加 ${libs.length} 个对标账号：${libs.map(l => esc(l.nickname || l.home_url)).join('、')}。会先用它们已入库的爆款做样本，再扒结构写你的原创稿。`
+    : '还没有对标账号：先去「对标账号」添加 1–3 个号并贴几条它的爆款链接，否则没有样本可扒。';
   openModal(`<div class="panel-head"><h2>⚡ 关键词扒爆款 · 原创成稿</h2><button class="close-btn" data-close>×</button></div>
-    <div class="import-hint">免登录抓爆款参考库近一周高互动作品 → AI 扒它们的结构（开头钩子 / 节奏 / 落点 / 标题机制）→ 结合你「生活记录 / 我如何做自媒体」的定位与真实素材，写一条既有爆款底子、又是你原创的选题与逐字稿。学结构不抄内容。</div>
+    <div class="import-hint">用对标账号的爆款样本 → AI 扒结构（开头钩子 / 节奏 / 落点 / 标题机制）→ 结合你「生活记录 / 我如何做自媒体」的定位与真实素材，写一条既有爆款底子、又是你原创的选题与逐字稿。学结构不抄内容。</div>
     <div class="field"><label>关键词（搜什么主题）</label><input id="kw-key" placeholder="比如：自媒体 / vlog / 副业 / 生活记录"></div>
     <div class="field" style="margin-top:12px"><label>归入类目</label><select id="kw-cat">${categories.map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join('')}</select></div>
     <div class="field" style="margin-top:12px"><label>额外关键词（可选，逗号分隔，扩大样本）</label><input id="kw-extra" placeholder="比如：自媒体,涨粉,运营"></div>
@@ -914,11 +1161,29 @@ function openKeywordModal() {
         extraKeywords: $('#kw-extra').value.trim()
       }) });
       closeModal(); await load();
-      toast(`已扒 ${r.samples} 条爆款样本（来自 ${r.libraries} 个参考库，命中 ${r.hit} 个），原创成稿就绪`);
+      toast(`已扒 ${r.samples} 条爆款样本（来自 ${r.libraries} 个对标账号，命中 ${r.hit} 个），原创成稿就绪`);
       openTopicDrawer(r.topic.id);
     } catch (e) { toast(e.message); }
     finally { el.disabled = false; el.textContent = old; }
   };
+}
+
+function teardownHtml(td, contentId) {
+  if (!td) return '';
+  const list = (arr) => (Array.isArray(arr) && arr.length ? arr.map(x => `<li>${esc(typeof x === 'string' ? x : (x.text || x.title || ''))}</li>`).join('') : '');
+  const conf = td.confidence === 'high' ? '高（有逐字稿）' : td.confidence === 'medium' ? '中' : '低（没拿到逐字稿，部分为推断）';
+  return `<div class="report-section"><h5>视频拆解 · 它在说什么 / 靠什么被记住</h5>
+    ${td.gist ? `<div class="deep-item"><b>在说什么</b><div>${esc(td.gist)}</div></div>` : ''}
+    ${td.hook ? `<div class="deep-item"><b>开头钩子</b><div>${esc(td.hook)}</div></div>` : ''}
+    ${(td.structure || []).length ? `<div class="deep-item"><b>结构</b><div>${td.structure.map(x => `<div>· ${typeof x === 'string' ? esc(x) : esc(x.step || '') + (x.what ? '：' + esc(x.what) : '')}</div>`).join('')}</div></div>` : ''}
+    ${td.emotion ? `<div class="deep-item"><b>情绪/身份</b><div>${esc(td.emotion)}</div></div>` : ''}
+    ${(td.mechanism || []).length ? `<div class="deep-item"><b>可复用机制</b><ul style="margin:4px 0 0 18px">${list(td.mechanism)}</ul></div>` : ''}
+    ${(td.takeaways || []).length ? `<div class="deep-item"><b>我能拿走的一招</b><ul style="margin:4px 0 0 18px">${list(td.takeaways)}</ul></div>` : ''}
+    ${(td.notCopy || []).length ? `<div class="deep-item"><b>不能照搬</b><ul style="margin:4px 0 0 18px">${list(td.notCopy)}</ul></div>` : ''}
+    ${(td.angles || []).length ? `<div class="deep-item"><b>落回我的选题（可直接进选题库）</b>${td.angles.map(a => `<div class="topic-line"><b>${esc(a.title || '')}</b> ${esc(a.evidence || '')}${a.judgement ? '｜' + esc(a.judgement) : ''}</div>`).join('')}</div>` : ''}
+    <div style="font-size:11px;color:var(--muted);margin-top:6px">可信度：${conf}${td.model ? ' · ' + esc(td.model) : ''}</div>
+    ${contentId ? `<div class="form-actions"><button class="btn sm" data-action="teardown" data-id="${contentId}">重新拆解</button></div>` : ''}
+  </div>`;
 }
 
 function openContentDrawer(id) {
@@ -927,24 +1192,45 @@ function openContentDrawer(id) {
   state.drawerContentId = id;
   const platform = (state.data.platforms || []).find(p => p.id === c.platform);
   const stats = c.public_stats || {};
-  const statText = Object.entries(stats).map(([k, v]) => `${k}: ${num(v)}`).join(' · ');
+  const statBits = [];
+  if (stats.views !== undefined) statBits.push(`播放 ${num(stats.views)}`);
+  if (stats.likes !== undefined) statBits.push(`点赞 ${num(stats.likes)}`);
+  if (stats.favorites !== undefined) statBits.push(`收藏 ${num(stats.favorites)}`);
+  if (stats.comments !== undefined) statBits.push(`评论 ${num(stats.comments)}`);
+  if (stats.shares !== undefined) statBits.push(`转发 ${num(stats.shares)}`);
   const weekAgo = new Date(Date.now() - 7 * 86400000).toISOString();
   const isStaleWork = Boolean(c.account_id) && !c.latest_snapshot && (c.publish_at || '') < weekAgo && c.video_url;
+  const asrReady = Boolean(state.data.aiStatus?.asr);
+  const videoBlock = c.video_play_url
+    ? `<video controls playsinline preload="none" poster="${esc(c.cover_url || '')}" src="${esc(c.video_play_url)}" style="width:100%;max-height:340px;border-radius:10px;background:#000;margin-bottom:10px"></video>
+       <div style="font-size:11px;color:var(--muted);margin:-4px 0 10px">没加载出来说明抖音 CDN 限制了外链，点下面「打开原视频」看</div>`
+    : (c.cover_url ? `<img src="${esc(c.cover_url)}" alt="封面" style="width:100%;max-height:280px;object-fit:contain;border-radius:10px;margin-bottom:12px">` : '');
   const body = `<div class="panel-head"><h2>${esc(c.title)}</h2><button class="close-btn" data-close>×</button></div>
-    ${isStaleWork ? `<div class="stale-hint">这条是更早抓取的历史作品，公开数据可能偏旧。点下方「刷新公开数据」即可按需更新并生成一次诊断快照。</div>` : ''}
-    <div style="font-size:12px;color:var(--sub);margin-bottom:12px">${esc(platform?.name || c.platform)} · 发布于 ${fmtTime(c.publish_at)}${c.author ? ' · ' + esc(c.author) : ''}</div>
-    ${c.cover_url ? `<img src="${esc(c.cover_url)}" alt="封面" style="width:100%;max-height:240px;object-fit:contain;border-radius:10px;margin-bottom:12px">` : ''}
-    ${c.video_url ? `<div style="margin-bottom:12px"><a class="btn sm" href="${esc(c.video_url)}" target="_blank" rel="noopener">↗ 打开原视频</a></div>` : ''}
-    ${statText ? `<div class="notes">解析到的公开数据：${esc(statText)}</div>` : ''}
-    <div class="report-section"><h5>视频文案 / 逐字稿（可改，保存后记入 AI）</h5>
-      <textarea id="content-transcript" rows="10" placeholder="把视频里说的话贴进来，AI 深度复盘会定位到具体句子">${esc(c.transcript || c.caption || '')}</textarea>
-      <div class="form-actions"><button class="btn sm primary" data-action="save-transcript" data-id="${c.id}">保存文案并深度复盘</button></div>
-    </div>
-    <div class="form-actions" style="flex-wrap:wrap">
+    ${isStaleWork ? `<div class="stale-hint">这条是更早抓取的历史作品，公开数据可能偏旧。点「刷新公开数据」按需更新并生成一次诊断快照。</div>` : ''}
+    <div style="font-size:12px;color:var(--sub);margin-bottom:10px">${esc(platform?.name || c.platform)} · 发布于 ${fmtTime(c.publish_at)}${c.author ? ' · ' + esc(c.author) : ''}${c.duration ? ` · ${c.duration} 秒` : ''}</div>
+    ${videoBlock}
+    ${statBits.length ? `<div class="notes" style="margin-bottom:10px">公开数据：${esc(statBits.join(' · '))}</div>` : ''}
+    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px">
+      ${c.video_url ? `<a class="btn sm" href="${esc(c.video_url)}" target="_blank" rel="noopener">↗ 打开原视频</a>` : ''}
       ${c.video_url ? `<button class="btn sm" data-action="refresh-public" data-id="${c.id}">↻ 刷新公开数据</button>` : ''}
       <button class="btn sm" data-action="fill" data-id="${c.id}">回填后台数字</button>
-      ${c.latest_report ? `<button class="btn sm primary" data-action="deep-diagnose" data-id="${c.id}">✦ AI 深度复盘</button>` : ''}
-      <button class="btn sm" data-close>关闭</button>
+    </div>
+    ${c.latest_report ? reportHtml(c.latest_report, c.id) : '<div class="hint-strip" style="margin-bottom:10px">这条还没有数据诊断：回填一次后台数字（或导入时的公开数据快照）就会生成，之后再让 AI 做深度复盘。</div>'}
+    ${c.teardown ? teardownHtml(c.teardown, c.id) : `<div class="report-section"><h5>视频拆解（它在说什么、靠什么被记住）</h5>
+        <div style="font-size:12px;color:var(--sub);margin-bottom:8px">没有逐字稿时按标题/文案/互动结构推断；有逐字稿（下面贴进来或转写）会准得多。</div>
+        <button class="btn sm primary" data-action="teardown" data-id="${c.id}">✦ 拆解这条视频</button></div>`}
+    <div class="report-section"><h5>文案（自动抓取）</h5>
+      ${c.caption ? `<div style="font-size:13px;line-height:1.7;white-space:pre-wrap;margin-bottom:6px">${esc(c.caption)}</div>` : '<div style="font-size:12px;color:var(--muted)">没有文案</div>'}
+      ${(c.hashtags && c.hashtags.length) ? '' : ''}
+    </div>
+    <div class="report-section"><h5>口播逐字稿（可粘贴 / 转写，保存后 AI 复盘能定位到句子）</h5>
+      <textarea id="content-transcript" rows="9" placeholder="把视频里真正说的话贴进来；或点下面的「语音转写」自动出稿">${esc(c.transcript || '')}</textarea>
+      <div class="form-actions" style="flex-wrap:wrap">
+        <button class="btn sm primary" data-action="save-transcript" data-id="${c.id}">保存逐字稿并深度复盘</button>
+        <button class="btn sm" data-action="transcribe" data-id="${c.id}" ${asrReady ? '' : 'title="需在 Cloudflare 变量里配置 ASR_API_KEY"'}>${asrReady ? '🎙 语音转写口播' : '🎙 语音转写（未配置 ASR_API_KEY）'}</button>
+        <button class="btn sm" data-close>关闭</button>
+      </div>
+      ${asrReady ? '' : '<div style="font-size:11px;color:var(--muted);margin-top:6px">要自动转写：在 Cloudflare 变量里加 ASR_API_KEY（OpenAI 兼容转写服务，如 Groq 免费 Whisper / 硅基流动 SenseVoice），可选 ASR_API_BASE、ASR_MODEL。不配也不影响粘贴。</div>'}
     </div>`;
   openDrawer(body);
 }
@@ -1253,14 +1539,78 @@ document.addEventListener('click', async (e) => {
       toast('热榜 Token 已保存到数据库并立即生效，去「热榜观察」点刷新热榜试试');
     }
   }
-  else if (action === 'bind-account') openBindAccountModal();
+  else if (action === 'bind-account') openBindAccountModal(el.dataset.kind || 'mine');
+  else if (action === 'import-account') openImportLinksModal(id);
   else if (action === 'refresh-account') {
-    el.disabled = true; const old = el.textContent; el.textContent = '抓取中…';
+    el.disabled = true; const old = el.textContent; el.textContent = '同步中…';
     try {
       const r = await api(`accounts/${id}/refresh`, { method: 'POST', body: JSON.stringify({}) });
       await load();
-      toast(`已刷新：抓取 ${r.works} 条，新增 ${r.created}、刷新 ${r.refreshed}，近 1 周 ${r.snapshotted} 条生成快照`);
+      const nm = (state.data.accounts || []).find(a => a.id === id)?.nickname || '账号';
+      if (r.ok) toast(`「${nm}」已同步：抓到 ${r.works} 条作品（新增 ${r.created}、刷新 ${r.refreshed}${r.snapshotted ? `、${r.snapshotted} 条生成诊断` : ''}）`);
+      else toast(`「${nm}」资料已更新；${r.reason || '作品列表暂不可用'}`);
     } catch (err) { toast(err.message); await load(); }
+    finally { el.disabled = false; el.textContent = old; }
+  }
+  else if (action === 'run-topic') {
+    try {
+      const r = await api('pipeline/start', { method: 'POST', body: JSON.stringify({ topicId: id }) });
+      await load();
+      if (r.run && ['queued', 'running'].includes(r.run.status)) { toast('流水线已开工：自动跑研究→方向→稿→审稿→发布包，跑完等你验收'); await driveRuns(false); }
+      else if (r.run) openRunModal(r.run.id);
+    } catch (err) { toast(err.message); }
+  }
+  else if (action === 'pipeline-auto') {
+    el.disabled = true; const old = el.textContent; el.textContent = '排队中…';
+    try {
+      const r = await api('pipeline/auto', { method: 'POST', body: JSON.stringify({ limit: 3 }) });
+      await load();
+      if (!r.created?.length) { toast('没有可开工的题：先让 AI 生成选题，或把已完成的先验收掉'); }
+      else { toast(`已排队 ${r.created.length} 条，全自动成稿开始（跑完一条会提示验收）`); await driveRuns(false); }
+    } catch (err) { toast(err.message); }
+    finally { el.disabled = false; el.textContent = old; }
+  }
+  else if (action === 'open-run') {
+    await openRunModal(id);
+  }
+  else if (action === 'accept-run') {
+    el.disabled = true; const old = el.textContent; el.textContent = '写入中…';
+    try {
+      await api(`pipeline/runs/${id}/review`, { method: 'POST', body: JSON.stringify({ action: 'approve' }) });
+      closeModal(); await load(); toast('已验收：成稿写入选题库，并进入发布日历「待发」');
+    } catch (err) { toast(err.message); el.disabled = false; el.textContent = old; }
+  }
+  else if (action === 'reject-run') {
+    const message = ($('#run-feedback')?.value || '').trim();
+    const level = $('#run-level')?.value || 'voice';
+    el.disabled = true; const old = el.textContent; el.textContent = '重跑中…';
+    try {
+      await api(`pipeline/runs/${id}/review`, { method: 'POST', body: JSON.stringify({ action: 'reject', message, level }) });
+      closeModal(); await load(); toast('已打回，流水线正在按你的意见重跑');
+      await driveRuns(false);
+    } catch (err) { toast(err.message); el.disabled = false; el.textContent = old; }
+  }
+  else if (action === 'run-retry') {
+    el.disabled = true; const old = el.textContent; el.textContent = '重试中…';
+    try {
+      await api(`pipeline/runs/${id}/review`, { method: 'POST', body: JSON.stringify({ action: 'retry' }) });
+      closeModal(); await load(); toast('已重试当前阶段');
+      await driveRuns(false);
+    } catch (err) { toast(err.message); el.disabled = false; el.textContent = old; }
+  }
+  else if (action === 'teardown') {
+    el.disabled = true; const old = el.textContent; el.textContent = 'AI 拆解中…';
+    try {
+      await api(`contents/${id}/teardown`, { method: 'POST', body: JSON.stringify({}) });
+      await load(); openContentDrawer(id); toast('拆解完成，落回我的选题已生成');
+    } catch (err) { toast(err.message); el.disabled = false; el.textContent = old; }
+  }
+  else if (action === 'transcribe') {
+    el.disabled = true; const old = el.textContent; el.textContent = '转写中…（要十几秒）';
+    try {
+      const r = await api(`contents/${id}/transcribe`, { method: 'POST', body: JSON.stringify({}) });
+      await load(); openContentDrawer(id); toast(r.transcript ? '语音转写完成，已填入逐字稿' : '转写完成但没有内容');
+    } catch (err) { toast(err.message); }
     finally { el.disabled = false; el.textContent = old; }
   }
   else if (action === 'del-account') {
@@ -1548,13 +1898,18 @@ document.addEventListener('click', async (e) => {
     } catch (err) { toast(err.message); }
     finally { el.disabled = false; el.textContent = old; }
   } else if (action === 'auto-topics' || action === 'draft-pending') {
-    el.disabled = true; const old = el.textContent; el.textContent = action === 'auto-topics' ? 'AI 筛题中…' : '补齐成稿中…';
+    el.disabled = true; const old = el.textContent; el.textContent = action === 'auto-topics' ? 'AI 筛题中…' : '排队中…';
     try {
       if (action === 'auto-topics') {
         const r = await api('topics/auto', { method: 'POST', body: JSON.stringify({}) });
-        await load(); toast(`已筛出 ${r.created} 条适合账号的选题，正在补写完整成稿`);
-        await finishDrafts(true);
-      } else await finishDrafts();
+        await load(); toast(`已筛出 ${r.created} 条适合账号的选题，已排进全自动流水线`);
+        await driveRuns(false);
+      } else {
+        const r = await api('pipeline/auto', { method: 'POST', body: JSON.stringify({ limit: 3 }) });
+        await load();
+        if (!r.created?.length) toast('没有可开工的题（已完成的请先验收）');
+        else { toast(`已排队 ${r.created.length} 条，全自动开跑`); await driveRuns(false); }
+      }
     } catch (err) { toast(err.message); }
     finally { el.disabled = false; el.textContent = old; }
   } else if (action === 'hot-decision') openHotDecisionModal(id, el.dataset.decision);
@@ -1576,11 +1931,11 @@ document.addEventListener('click', async (e) => {
       } else if (action === 'screen-hotlist') {
         const r = await api('hotlist/screen', { method: 'POST', body: JSON.stringify({}) });
         await load(); toast(`筛选 ${r.screened} 条，自动入选题库 ${r.added} 条${r.remaining ? `；还剩 ${r.remaining} 条待筛` : ''}`);
-        await finishDrafts(true);
+        if (r.added) await driveRuns(true);
       } else {
         const r = await api('topics/mother', { method: 'POST', body: JSON.stringify({}) });
-        await load(); toast(`已从母体裂变出 ${r.created.length} 个选题，正在补写完整成稿`);
-        await finishDrafts(true);
+        await load(); toast(`已从母体裂变出 ${r.created.length} 个选题，已排进全自动流水线`);
+        await driveRuns(false);
       }
     } catch (err) { toast(err.message); }
     finally { el.disabled = false; el.textContent = old; }

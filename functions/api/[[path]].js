@@ -4,8 +4,11 @@ import { fetchHotlists, CACHE_TTL_MS, parseVerdicts, resolveIsasToken, envDiagno
 import { generateTopicDraft, generateRevision, parseTopicList, parseKeywordDraft, firstCover, patchSentence } from '../../lib/draft.js';
 import { generateDeepDiagnose } from '../../lib/deep-diagnose.js';
 import { parseVideoLink, extractVideoUrl, detectPlatformFromUrl } from '../../lib/ingest.js';
-import { fetchPublicData, fetchAccountWorks } from '../../lib/fetch-public.js';
+import { fetchPublicData, fetchAccountWorks, extractAwemeId } from '../../lib/fetch-public.js';
 import { generateCoverImage, buildCoverPrompt, coverImageRatio, DEFAULT_IMAGE_MODEL } from '../../lib/image.js';
+import { runStep, ruleCheck, STAGE_LABELS as PIPE_STAGE_LABELS, MAX_ROUNDS } from '../../lib/pipeline.js';
+import { generateTeardown } from '../../lib/teardown.js';
+import { transcribeVideoUrl } from '../../lib/asr.js';
 
 const json = (data, status = 200) => new Response(JSON.stringify(data), {
   status,
@@ -76,9 +79,16 @@ const NEW_TABLES = [
     id TEXT PRIMARY KEY, platform TEXT NOT NULL DEFAULT 'douyin',
     nickname TEXT NOT NULL DEFAULT '', home_url TEXT NOT NULL DEFAULT '',
     sec_uid TEXT NOT NULL DEFAULT '', fetch_limit INTEGER NOT NULL DEFAULT 30,
-    keywords TEXT NOT NULL DEFAULT '',
+    keywords TEXT NOT NULL DEFAULT '', kind TEXT NOT NULL DEFAULT 'mine',
+    meta TEXT NOT NULL DEFAULT '{}',
     last_fetched_at TEXT, last_error TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS runs (
+    id TEXT PRIMARY KEY, topic_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'queued',
+    stage TEXT NOT NULL DEFAULT 'gather', round INTEGER NOT NULL DEFAULT 1,
+    feedback TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL, finished_at TEXT
   )`
 ];
 
@@ -99,7 +109,9 @@ const TOPIC_EXTRA_COLUMNS = [
 ];
 
 const ACCOUNT_EXTRA_COLUMNS = [
-  ['keywords', "TEXT NOT NULL DEFAULT ''"]
+  ['keywords', "TEXT NOT NULL DEFAULT ''"],
+  ['kind', "TEXT NOT NULL DEFAULT 'mine'"],
+  ['meta', "TEXT NOT NULL DEFAULT '{}'"]
 ];
 
 const CONTENT_EXTRA_COLUMNS = [
@@ -109,7 +121,10 @@ const CONTENT_EXTRA_COLUMNS = [
   ['transcript', "TEXT NOT NULL DEFAULT ''"],
   ['author', "TEXT NOT NULL DEFAULT ''"],
   ['public_stats', "TEXT NOT NULL DEFAULT '{}'"],
-  ['account_id', "TEXT NOT NULL DEFAULT ''"]
+  ['account_id', "TEXT NOT NULL DEFAULT ''"],
+  ['video_play_url', "TEXT NOT NULL DEFAULT ''"],
+  ['duration', 'INTEGER'],
+  ['teardown_json', 'TEXT']
 ];
 const DIAGNOSIS_EXTRA_COLUMNS = [
   ['deep_json', 'TEXT']
@@ -128,6 +143,10 @@ async function ensureSchema(db) {
     for (const [name, decl] of extra) {
       if (!cols.includes(name)) {
         try { await db.prepare(`ALTER TABLE ${table} ADD COLUMN ${name} ${decl}`).run(); } catch {}
+        // 老库一次性回填：带关键词的旧账号原本是「爆款参考库」，迁到对标账号
+        if (table === 'accounts' && name === 'kind') {
+          try { await db.prepare("UPDATE accounts SET kind = 'benchmark' WHERE keywords <> ''").run(); } catch {}
+        }
       }
     }
   }
@@ -168,9 +187,22 @@ async function insertSnapshotWithReport(db, content, metrics, filledAt, config) 
   const window = getWindow(dataAgeMinutes, config);
   const histRows = await db.prepare('SELECT metrics_json FROM snapshots WHERE platform = ? AND window = ? AND filled_at < ?')
     .bind(content.platform, window, filledAt).all();
+  // 账号内基线：同账号其他作品的公开互动（跨窗口也行）——同窗口样本不够时用它，避免「样本不足」就什么都不判
+  let accountId = content.account_id || '';
+  if (!accountId) {
+    const cRow = await db.prepare('SELECT account_id FROM contents WHERE id = ?').bind(content.id).first().catch(() => null);
+    accountId = cRow?.account_id || '';
+  }
+  let accountMetrics = [];
+  if (accountId) {
+    const acctRows = await db.prepare('SELECT public_stats FROM contents WHERE account_id = ? AND id <> ? AND platform = ?')
+      .bind(accountId, content.id, content.platform).all();
+    accountMetrics = (acctRows.results || []).map(r => parseJson(r.public_stats, {})).filter(m => m && Object.keys(m).length);
+  }
   const report = diagnose({
     platform: content.platform, metrics, dataAgeMinutes,
     historicalMetrics: (histRows.results || []).map(parseMetrics),
+    accountMetrics,
     fieldLabels: labelMap(fields), fieldTypes: typeMap(fields), config
   });
   const snapId = uid(), diagId = uid(), t = now();
@@ -187,8 +219,8 @@ function serializeTopic(row) {
 
 function serializeContent(row) {
   if (!row) return null;
-  const { public_stats, ...rest } = row;
-  return { ...rest, public_stats: parseJson(public_stats, {}) };
+  const { public_stats, teardown_json, ...rest } = row;
+  return { ...rest, public_stats: parseJson(public_stats, {}), teardown: parseJson(teardown_json, null) };
 }
 
 async function saveIngestedContent(db, { body, url, parsed, env }) {
@@ -203,6 +235,8 @@ async function saveIngestedContent(db, { body, url, parsed, env }) {
   const publishAt = body.publish_at ? new Date(body.publish_at).toISOString() : (parsed?.publish_at || now());
   if (Number.isNaN(Date.parse(publishAt))) throw Object.assign(new Error('发布时间格式不正确'), { status: 400 });
   const coverUrl = String(body.cover_url || '').trim() || parsed?.cover_url || '';
+  const playUrl = parsed?.video_play_url || '';
+  const duration = parsed?.duration || null;
   const author = parsed?.author || '';
   const publicStats = parsed?.stats || {};
   const t = now();
@@ -212,14 +246,14 @@ async function saveIngestedContent(db, { body, url, parsed, env }) {
     if (dup) contentId = dup.id;
   }
   if (contentId) {
-    await db.prepare(`UPDATE contents SET title = ?, caption = ?, transcript = ?, video_url = ?, cover_url = ?, author = ?, public_stats = ?, publish_at = ?, updated_at = ? WHERE id = ?`)
-      .bind(title, caption, transcript, videoUrl, coverUrl, author, JSON.stringify(publicStats), publishAt, t, contentId).run();
+    await db.prepare(`UPDATE contents SET title = ?, caption = ?, transcript = ?, video_url = ?, cover_url = ?, video_play_url = ?, duration = ?, author = ?, public_stats = ?, publish_at = ?, updated_at = ? WHERE id = ?`)
+      .bind(title, caption, transcript, videoUrl, coverUrl, playUrl, duration, author, JSON.stringify(publicStats), publishAt, t, contentId).run();
   } else {
     contentId = uid();
     await db.prepare(`INSERT INTO contents
-      (id, title, platform, publish_at, status, note, video_url, cover_url, caption, transcript, author, public_stats, created_at, updated_at)
-      VALUES (?, ?, ?, ?, 'published', ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .bind(contentId, title, platform, publishAt, String(body.note || ''), videoUrl, coverUrl, caption, transcript, author, JSON.stringify(publicStats), t, t).run();
+      (id, title, platform, publish_at, status, note, video_url, cover_url, caption, transcript, author, public_stats, video_play_url, duration, created_at, updated_at)
+      VALUES (?, ?, ?, ?, 'published', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .bind(contentId, title, platform, publishAt, String(body.note || ''), videoUrl, coverUrl, caption, transcript, author, JSON.stringify(publicStats), playUrl, duration, t, t).run();
   }
   let autoSnapshot = false;
   if (Object.keys(publicStats).length) {
@@ -266,15 +300,15 @@ async function upsertAccountWorks(db, { account, works, env }) {
       if (dup) contentId = dup.id;
     }
     if (contentId) {
-      await db.prepare(`UPDATE contents SET title = ?, caption = ?, video_url = ?, cover_url = ?, author = ?, public_stats = ?, publish_at = ?, account_id = ?, updated_at = ? WHERE id = ?`)
-        .bind(title, caption, videoUrl, w.cover_url || '', w.author || '', JSON.stringify(publicStats), publishAt, account.id, t, contentId).run();
+      await db.prepare(`UPDATE contents SET title = ?, caption = ?, video_url = ?, cover_url = ?, author = ?, public_stats = ?, publish_at = ?, account_id = ?, video_play_url = ?, duration = ?, updated_at = ? WHERE id = ?`)
+        .bind(title, caption, videoUrl, w.cover_url || '', w.author || '', JSON.stringify(publicStats), publishAt, account.id, w.video_play_url || '', w.duration || null, t, contentId).run();
       refreshed++;
     } else {
       contentId = uid();
       await db.prepare(`INSERT INTO contents
-        (id, title, platform, publish_at, status, note, video_url, cover_url, caption, transcript, author, public_stats, account_id, created_at, updated_at)
-        VALUES (?, ?, ?, ?, 'published', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-        .bind(contentId, title, platform, publishAt, '账号作品抓取', videoUrl, w.cover_url || '', caption, w.transcript || '', w.author || '', JSON.stringify(publicStats), account.id, t, t).run();
+        (id, title, platform, publish_at, status, note, video_url, cover_url, caption, transcript, author, public_stats, account_id, video_play_url, duration, created_at, updated_at)
+        VALUES (?, ?, ?, ?, 'published', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .bind(contentId, title, platform, publishAt, '账号作品抓取', videoUrl, w.cover_url || '', caption, w.transcript || '', w.author || '', JSON.stringify(publicStats), account.id, w.video_play_url || '', w.duration || null, t, t).run();
       created++;
     }
     // 只为最近 1 周的作品自动生成快照（带漏斗诊断）；历史作品等点开再刷新
@@ -290,8 +324,26 @@ async function upsertAccountWorks(db, { account, works, env }) {
   return { created, refreshed, snapshotted, total: works.length };
 }
 
-// 保存账号配置并立即抓一次作品列表。limit 缺省 30；nickname 可由用户手填，或由抓取结果回填。
-// keywords（爆款参考库）：逗号分隔的搜索关键词，供「关键词扒爆款」选题用，免登录拉这些账号近一周高互动作品
+// 账号资料（昵称/头像/粉丝/作品数）写进 meta；昵称永远以账号资料为准，不用作品作者凑
+function mergeAccountMeta(curMeta, info, account) {
+  let meta = {};
+  try { meta = JSON.parse(curMeta || '{}') || {}; } catch {}
+  if (info) {
+    meta = {
+      ...meta,
+      avatar: info.avatar || meta.avatar || '',
+      signature: info.signature || meta.signature || '',
+      awemeCount: info.awemeCount ?? meta.awemeCount ?? null,
+      followerCount: info.followerCount ?? meta.followerCount ?? null,
+      totalFavorited: info.totalFavorited ?? meta.totalFavorited ?? null,
+      uniqueId: info.uniqueId || meta.uniqueId || ''
+    };
+  }
+  return meta;
+}
+
+// 保存账号配置并立即抓一次作品列表。limit 缺省 30；nickname 优先取账号资料接口，取不到才用用户手填。
+// kind：mine=我的账号（账号总览）｜benchmark=对标/爆款参考库（对标账号页，关键词扒爆款的数据来源）
 async function saveAndFetchAccount(db, { body, env }) {
   const platform = ['douyin', 'bilibili'].includes(String(body.platform || '').trim()) ? String(body.platform).trim() : 'douyin';
   const url = String(body.url || body.home_url || '').trim();
@@ -300,15 +352,17 @@ async function saveAndFetchAccount(db, { body, env }) {
   const fetchLimit = Math.min(Math.max(Number(body.fetch_limit) || 30, 1), 60);
   const nickname = String(body.nickname || '').trim();
   const keywords = String(body.keywords || '').trim();
+  const kind = body.kind === 'benchmark' ? 'benchmark' : (body.kind === 'mine' ? 'mine' : '');
   const t = now();
   const acctId = String(body.id || '').trim() || uid();
-  const exists = await db.prepare('SELECT id FROM accounts WHERE id = ?').bind(acctId).first();
+  const exists = await db.prepare('SELECT * FROM accounts WHERE id = ?').bind(acctId).first();
+  const finalKind = kind || exists?.kind || 'mine';
   if (exists) {
-    await db.prepare('UPDATE accounts SET platform = ?, nickname = ?, home_url = ?, sec_uid = ?, fetch_limit = ?, keywords = ?, updated_at = ? WHERE id = ?')
-      .bind(platform, nickname, url, secUid, fetchLimit, keywords, t, acctId).run();
+    await db.prepare('UPDATE accounts SET platform = ?, nickname = ?, home_url = ?, sec_uid = ?, fetch_limit = ?, keywords = ?, kind = ?, updated_at = ? WHERE id = ?')
+      .bind(platform, nickname || exists.nickname || '', url, secUid, fetchLimit, keywords, finalKind, t, acctId).run();
   } else {
-    await db.prepare('INSERT INTO accounts (id, platform, nickname, home_url, sec_uid, fetch_limit, keywords, last_error, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-      .bind(acctId, platform, nickname, url, secUid, fetchLimit, keywords, '', t, t).run();
+    await db.prepare('INSERT INTO accounts (id, platform, nickname, home_url, sec_uid, fetch_limit, keywords, kind, meta, last_error, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .bind(acctId, platform, nickname, url, secUid, fetchLimit, keywords, finalKind, '{}', '', t, t).run();
   }
   const account = { id: acctId, platform, home_url: url, sec_uid: secUid, fetch_limit: fetchLimit };
   // 前端先保存拿 id 立刻有反馈，再单独调 /refresh 抓取，避免抓取慢时按钮一直卡着像「没反应」
@@ -316,41 +370,65 @@ async function saveAndFetchAccount(db, { body, env }) {
     const row = await db.prepare('SELECT * FROM accounts WHERE id = ?').bind(acctId).first();
     return json({ account: row, fetched: false, deferred: true }, 201);
   }
-  // 抓作品列表
+  const r = await doFetchAccount(db, { account, acctId, env, keepNickname: nickname });
+  return json({ ...r, account: r.account, fetched: r.ok, works: r.works || 0, created: r.created || 0, refreshed: r.refreshed || 0, snapshotted: r.snapshotted || 0, warning: r.ok ? undefined : r.reason }, 201);
+}
+
+// 抓一次账号资料 + 作品列表并落库；资料接口成功就补昵称/头像/粉丝/作品数
+async function doFetchAccount(db, { account, acctId, env, keepNickname = '' }) {
+  const cur = await db.prepare('SELECT * FROM accounts WHERE id = ?').bind(acctId).first();
   let fetchResult;
   try {
-    fetchResult = await fetchAccountWorks({ platform, url, secUid, limit: fetchLimit, env });
+    fetchResult = await fetchAccountWorks({ platform: account.platform, url: account.home_url, secUid: account.sec_uid, limit: account.fetch_limit, env });
   } catch (e) {
     fetchResult = { ok: false, code: 'FEED_ERROR', reason: String(e?.message || e).slice(0, 120) };
   }
+  const info = fetchResult.info || null;
+  const meta = mergeAccountMeta(cur?.meta, info, account);
+  const nick = info?.nickname || keepNickname || cur?.nickname || '';
   if (!fetchResult.ok) {
-    await db.prepare('UPDATE accounts SET last_error = ?, updated_at = ? WHERE id = ?').bind(fetchResult.reason || fetchResult.code, now(), acctId).run();
+    await db.prepare('UPDATE accounts SET nickname = ?, sec_uid = ?, meta = ?, last_fetched_at = ?, last_error = ?, updated_at = ? WHERE id = ?')
+      .bind(nick, fetchResult.secUid || account.sec_uid || cur?.sec_uid || '', JSON.stringify(meta), now(), fetchResult.reason || fetchResult.code, now(), acctId).run();
     const row = await db.prepare('SELECT * FROM accounts WHERE id = ?').bind(acctId).first();
-    return json({ account: row, fetched: false, works: 0, created: 0, refreshed: 0, snapshotted: 0, warning: fetchResult.reason || fetchResult.code }, 201);
+    return { ok: false, code: fetchResult.code, reason: fetchResult.reason || fetchResult.code, account: row, works: 0 };
   }
   const works = fetchResult.works || [];
   const sync = await upsertAccountWorks(db, { account, works, env });
-  const finalNickname = nickname || works[0]?.author || nickname;
-  await db.prepare('UPDATE accounts SET sec_uid = ?, nickname = ?, last_fetched_at = ?, last_error = ?, updated_at = ? WHERE id = ?')
-    .bind(fetchResult.secUid || secUid, finalNickname, now(), '', now(), acctId).run();
+  await db.prepare('UPDATE accounts SET nickname = ?, sec_uid = ?, meta = ?, last_fetched_at = ?, last_error = ?, updated_at = ? WHERE id = ?')
+    .bind(nick, fetchResult.secUid || account.sec_uid || cur?.sec_uid || '', JSON.stringify(meta), now(), '', now(), acctId).run();
   const row = await db.prepare('SELECT * FROM accounts WHERE id = ?').bind(acctId).first();
-  return json({ account: row, fetched: true, works: works.length, ...sync }, 201);
+  return { ok: true, ...sync, works: works.length, account: row };
+}
+
+// 批量导入作品链接：抖音免登录作品列表已不可用时的兜底——粘贴自己的作品分享链接，一条条抓公开数据入库
+async function importAccountLinks(db, { account, text, env }) {
+  const urls = [];
+  for (const raw of String(text || '').split(/[\s,，、\n]+/)) {
+    const u = extractVideoUrl(raw);
+    if (u && /douyin\.com|iesdouyin\.com|v\.douyin\.com/i.test(u)) urls.push(u);
+  }
+  const uniq = [...new Set(urls)].slice(0, 60);
+  if (!uniq.length) throw Object.assign(new Error('没识别到抖音作品链接，请粘贴视频分享链接（可一次多行）'), { status: 400 });
+  const works = [];
+  const failed = [];
+  for (const u of uniq) {
+    const r = await fetchPublicData({ url: u, platform: 'douyin', env });
+    if (r.ok && r.parsed) {
+      works.push({ ...r.parsed, video_url: r.parsed.video_url || u, aweme_id: extractAwemeId(u) });
+    } else {
+      failed.push({ url: u, reason: r.reason || '抓取失败' });
+    }
+  }
+  const sync = works.length ? await upsertAccountWorks(db, { account, works, env }) : { created: 0, refreshed: 0, snapshotted: 0 };
+  await db.prepare('UPDATE accounts SET last_fetched_at = ?, updated_at = ? WHERE id = ?').bind(now(), now(), account.id).run();
+  return { ...sync, total: uniq.length, failed };
 }
 
 // 重新抓取某个账号最近的作品列表（更新已有数据 + 新增），并按节奏记录 last_fetched_at
 async function refreshAccount(db, accountId, env) {
   const account = await db.prepare('SELECT * FROM accounts WHERE id = ?').bind(accountId).first();
   if (!account) return null;
-  const fetchResult = await fetchAccountWorks({ platform: account.platform, url: account.home_url, secUid: account.sec_uid, limit: account.fetch_limit, env });
-  if (!fetchResult.ok) {
-    await db.prepare('UPDATE accounts SET last_error = ?, updated_at = ? WHERE id = ?').bind(fetchResult.reason || fetchResult.code, now(), accountId).run();
-    return { ok: false, reason: fetchResult.reason || fetchResult.code };
-  }
-  const works = fetchResult.works || [];
-  const sync = await upsertAccountWorks(db, { account, works, env });
-  await db.prepare('UPDATE accounts SET sec_uid = ?, last_fetched_at = ?, last_error = ?, updated_at = ? WHERE id = ?')
-    .bind(fetchResult.secUid || account.sec_uid, now(), '', now(), accountId).run();
-  return { ok: true, works: works.length, ...sync };
+  return doFetchAccount(db, { account, acctId: accountId, env });
 }
 
 // 单条作品点开时按需刷新：重抓这一条的公开数据并生成快照（含历史作品）
@@ -363,8 +441,8 @@ async function refreshOneWorkPublic(db, content, env) {
   const publicStats = parsed?.stats || {};
   const t = now();
   const caption = String(content.caption || '').trim() || parsed?.caption || '';
-  await db.prepare('UPDATE contents SET caption = ?, video_url = ?, cover_url = ?, author = ?, public_stats = ?, updated_at = ? WHERE id = ?')
-    .bind(caption, parsed?.video_url || url, parsed?.cover_url || content.cover_url, parsed?.author || content.author, JSON.stringify(publicStats), t, content.id).run();
+  await db.prepare('UPDATE contents SET caption = ?, video_url = ?, cover_url = ?, video_play_url = ?, author = ?, public_stats = ?, updated_at = ? WHERE id = ?')
+    .bind(caption, parsed?.video_url || url, parsed?.cover_url || content.cover_url, parsed?.video_play_url || content.video_play_url || '', parsed?.author || content.author, JSON.stringify(publicStats), t, content.id).run();
   let autoSnapshot = false;
   if (Object.keys(publicStats).length) {
     const platformRow = await db.prepare('SELECT * FROM platforms WHERE id = ?').bind(content.platform).first();
@@ -454,6 +532,20 @@ async function runDraftBatch(db, env, ids, { maxItems = 2, budgetMs = 20000 } = 
     }
   }
   return { done, failed, remaining: await countPendingDrafts(db) };
+}
+
+// 把选题排进全自动流水线（新路径）：创建/入池都只入队，不在这里阻塞式生成
+async function enqueueRuns(db, topicIds) {
+  const t = now(); let n = 0;
+  for (const topicId of topicIds) {
+    if (!topicId) continue;
+    const active = await db.prepare("SELECT id FROM runs WHERE topic_id = ? AND status IN ('queued','running','awaiting_review') LIMIT 1").bind(topicId).first();
+    if (active) continue;
+    await db.prepare('INSERT INTO runs (id, topic_id, status, stage, round, feedback, state, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?)')
+      .bind(uid(), topicId, 'queued', 'gather', '', '{}', t, t).run();
+    n++;
+  }
+  return n;
 }
 
 async function countPendingDrafts(db) {
@@ -560,7 +652,7 @@ export async function onRequest({ request, env }) {
 
     // GET /api/bootstrap
     if (request.method === 'GET' && (parts.length === 0 || (parts.length === 1 && parts[0] === 'bootstrap'))) {
-      const [platformRows, settingRows, contentRows, snapshotRows, diagnosisRows, noteRows, projectRows, versionRows, chatRows, profileRows, topicRows, prefRows, accountRows] = await Promise.all([
+      const [platformRows, settingRows, contentRows, snapshotRows, diagnosisRows, noteRows, projectRows, versionRows, chatRows, profileRows, topicRows, prefRows, accountRows, runRows] = await Promise.all([
         db.prepare('SELECT * FROM platforms ORDER BY rowid').all(),
         db.prepare('SELECT * FROM settings').all(),
         db.prepare('SELECT * FROM contents ORDER BY publish_at DESC, created_at DESC').all(),
@@ -573,7 +665,8 @@ export async function onRequest({ request, env }) {
         db.prepare('SELECT * FROM profile').all(),
         db.prepare('SELECT * FROM topics ORDER BY created_at DESC').all(),
         db.prepare('SELECT * FROM preferences ORDER BY created_at DESC LIMIT 120').all(),
-        db.prepare('SELECT * FROM accounts ORDER BY updated_at DESC').all()
+        db.prepare('SELECT * FROM accounts ORDER BY updated_at DESC').all(),
+        db.prepare('SELECT * FROM runs ORDER BY created_at DESC LIMIT 40').all()
       ]);
       const platforms = (platformRows.results || []).map(r => ({
         id: r.id, name: r.name, fields: parseFields(r),
@@ -598,7 +691,11 @@ export async function onRequest({ request, env }) {
         const snaps = snapsByContent[c.id] || [];
         const latest = snaps[snaps.length - 1] || null;
         return {
-          ...c, snapshots: snaps, snapshot_count: snaps.length, latest_snapshot: latest,
+          ...c,
+          // 公开互动与拆解要以对象给前端（库里是 JSON 文本），否则抽屉/对标表读不到点赞收藏
+          public_stats: parseJson(c.public_stats, {}),
+          teardown: parseJson(c.teardown_json, null),
+          snapshots: snaps, snapshot_count: snaps.length, latest_snapshot: latest,
           latest_report: latest ? (diagBySnapshot[latest.id] || null) : null
         };
       });
@@ -641,11 +738,12 @@ export async function onRequest({ request, env }) {
         topics: (topicRows.results || []).map(serializeTopic),
         pendingDrafts: (topicRows.results || []).filter(t => t.draft_status !== 'ready').length,
         preferences: prefRows.results || [],
-        accounts: (accountRows.results || []).map(a => ({ ...a })),
+        accounts: (accountRows.results || []).map(a => ({ ...a, meta: parseJson(a.meta, {}) })),
+        runs: (runRows.results || []).map(r => ({ ...r, state: parseJson(r.state, {}), round: Number(r.round) || 1 })),
         topicChats,
         hotlist,
         profile,
-        aiStatus: { ...modelStatus(env), isas: Boolean(resolveIsasToken(hotEnv).token), isasFromDb: Boolean(!resolveIsasToken(env).token && resolveIsasToken(hotEnv).token), parser: Boolean(env.PARSE_API_BASE), imageModel: env.AGNES_IMAGE_MODEL || DEFAULT_IMAGE_MODEL, env: envDiagnostics(env) }
+        aiStatus: { ...modelStatus(env), isas: Boolean(resolveIsasToken(hotEnv).token), isasFromDb: Boolean(!resolveIsasToken(env).token && resolveIsasToken(hotEnv).token), parser: Boolean(env.PARSE_API_BASE), imageModel: env.AGNES_IMAGE_MODEL || DEFAULT_IMAGE_MODEL, asr: Boolean(env.ASR_API_KEY), dataApi: Boolean(env.DOUYIN_API_BASE && env.DOUYIN_API_KEY), env: envDiagnostics(env) }
       });
     }
 
@@ -865,8 +963,10 @@ export async function onRequest({ request, env }) {
         if (!cur) return fail('账号不存在', 404);
         const nextNick = body.nickname !== undefined ? String(body.nickname).trim() : cur.nickname;
         const nextKw = body.keywords !== undefined ? String(body.keywords).trim() : cur.keywords;
-        await db.prepare('UPDATE accounts SET keywords = ?, nickname = ?, updated_at = ? WHERE id = ?')
-          .bind(nextKw, nextNick, now(), id).run();
+        const nextKind = ['mine', 'benchmark'].includes(body.kind) ? body.kind : cur.kind;
+        const nextLimit = body.fetch_limit !== undefined ? Math.min(Math.max(Number(body.fetch_limit) || 30, 1), 60) : cur.fetch_limit;
+        await db.prepare('UPDATE accounts SET keywords = ?, nickname = ?, kind = ?, fetch_limit = ?, updated_at = ? WHERE id = ?')
+          .bind(nextKw, nextNick, nextKind, nextLimit, now(), id).run();
         const row = await db.prepare('SELECT * FROM accounts WHERE id = ?').bind(id).first();
         return json({ account: row });
       }
@@ -876,7 +976,16 @@ export async function onRequest({ request, env }) {
     if (request.method === 'POST' && parts.length === 3 && parts[0] === 'accounts' && parts[2] === 'refresh') {
       const r = await refreshAccount(db, parts[1], env);
       if (!r) return fail('账号不存在', 404);
-      if (!r.ok) return fail(r.reason || '抓取失败', 502);
+      // 作品抓取失败但账号资料（昵称/粉丝/作品数）拿到了：仍返回 200，把「为什么没作品 + 怎么补」说清楚
+      return json(r);
+    }
+
+    // POST /api/accounts/:id/import —— 批量粘贴作品链接导入（免登录作品列表不可用时的兜底）
+    if (request.method === 'POST' && parts.length === 3 && parts[0] === 'accounts' && parts[2] === 'import') {
+      const account = await db.prepare('SELECT * FROM accounts WHERE id = ?').bind(parts[1]).first();
+      if (!account) return fail('账号不存在', 404);
+      const body = await readBody(request);
+      const r = await importAccountLinks(db, { account, text: body.text || body.links || body.url || '', env });
       return json({ ok: true, ...r });
     }
 
@@ -936,6 +1045,40 @@ export async function onRequest({ request, env }) {
         await db.prepare('DELETE FROM contents WHERE id = ?').bind(id).run();
         return json({ ok: true });
       }
+    }
+
+    // POST /api/contents/:id/teardown —— 视频拆解：这条在说什么、靠什么被记住、我能拿走哪一层结构
+    if (request.method === 'POST' && parts.length === 3 && parts[0] === 'contents' && parts[2] === 'teardown') {
+      const id = parts[1];
+      const content = await db.prepare('SELECT * FROM contents WHERE id = ?').bind(id).first();
+      if (!content) return fail('内容不存在', 404);
+      const stats = parseJson(content.public_stats, {});
+      let account = {};
+      if (content.account_id) {
+        const row = await db.prepare('SELECT * FROM accounts WHERE id = ?').bind(content.account_id).first();
+        if (row) account = row;
+      }
+      let median = null;
+      if (content.account_id) {
+        const others = await db.prepare('SELECT public_stats FROM contents WHERE account_id = ? AND id <> ?').bind(content.account_id, id).all();
+        const likes = (others.results || []).map(r => parseJson(r.public_stats, {}).likes).filter(v => typeof v === 'number' && v > 0).sort((a, b) => a - b);
+        if (likes.length >= 2) median = { likes: likes[Math.floor(likes.length / 2)] };
+      }
+      const { profile, notes, prefs } = await loadProfileNotes(db, 20);
+      const teardown = await generateTeardown({ env, content: { ...content, transcript: content.transcript || '' }, stats, account, median, profile, notes, prefs });
+      await db.prepare('UPDATE contents SET teardown_json = ?, updated_at = ? WHERE id = ?').bind(JSON.stringify(teardown), now(), id).run();
+      return json({ teardown });
+    }
+
+    // POST /api/contents/:id/transcribe —— 语音转写（需配置 ASR_API_KEY；没配就明确说不行，不假装）
+    if (request.method === 'POST' && parts.length === 3 && parts[0] === 'contents' && parts[2] === 'transcribe') {
+      const id = parts[1];
+      const content = await db.prepare('SELECT * FROM contents WHERE id = ?').bind(id).first();
+      if (!content) return fail('内容不存在', 404);
+      const r = await transcribeVideoUrl({ env, videoUrl: content.video_play_url || '' });
+      if (!r.ok) return json({ ok: false, code: r.code, error: r.reason }, r.code === 'NO_ASR_KEY' || r.code === 'NO_VIDEO' ? 400 : 502);
+      await db.prepare('UPDATE contents SET transcript = ?, updated_at = ? WHERE id = ?').bind(r.text, now(), id).run();
+      return json({ ok: true, transcript: r.text, model: r.model });
     }
 
     // POST /api/contents/:id/deep-diagnose —— AI 深度复盘：数据归因 + 定点改法 + 母体裂变
@@ -1160,10 +1303,10 @@ export async function onRequest({ request, env }) {
         await db.prepare("UPDATE hotlist_items SET verdict = 'pooled', updated_at = ? WHERE id = ?")
           .bind(now(), v.id).run();
       }
-      const draft = addedIds.length ? await runDraftBatch(db, env, addedIds, { maxItems: 2, budgetMs: 18000 }) : { done: 0, failed: 0, remaining: await countPendingDrafts(db) };
+      const queued = addedIds.length ? await enqueueRuns(db, addedIds) : 0;
       const stateAfter = await getHotlistState(db, hotEnv);
       const remaining = stateAfter.items.filter(i => i.batch_at === batchAt && i.verdict === 'unscreened').length;
-      return json({ screened, fit, added: addedIds.length, draftDone: draft.done, remaining, pendingDrafts: draft.remaining, state: stateAfter });
+      return json({ screened, fit, added: addedIds.length, queued, remaining, state: stateAfter });
     }
 
     // POST /api/hotlist/decision —— 入选题库 / 仅参考 / 没跟（附理由）
@@ -1183,10 +1326,128 @@ export async function onRequest({ request, env }) {
           title: item.title, source: 'hot', evidence: item.evidence, judgement: item.judgement,
           note: reason || item.path, platform: item.platform, hotId: item.id
         });
-        await runDraftBatch(db, env, [id], { budgetMs: 22000 });
+        await enqueueRuns(db, [id]);
         return json({ ok: true, topicId: id });
       }
       return json({ ok: true });
+    }
+
+    // ───────────────── 全自动流水线：start / auto / tick / review ─────────────────
+    const parseRun = (row) => (row ? { ...row, state: parseJson(row.state, {}), round: Number(row.round) || 1 } : null);
+    const activeRunCount = async () => {
+      const r = await db.prepare("SELECT COUNT(*) AS n FROM runs WHERE status IN ('queued','running')").first();
+      return Number(r?.n || 0);
+    };
+
+    // POST /api/pipeline/start —— 给某个选题开工（已有进行中的 run 就复用）
+    if (request.method === 'POST' && parts.length === 2 && parts[0] === 'pipeline' && parts[1] === 'start') {
+      const body = await readBody(request);
+      const topicId = String(body.topicId || '').trim();
+      if (!topicId) return fail('缺少 topicId');
+      const topic = await db.prepare('SELECT * FROM topics WHERE id = ?').bind(topicId).first();
+      if (!topic) return fail('选题不存在', 404);
+      const existing = await db.prepare("SELECT * FROM runs WHERE topic_id = ? AND status IN ('queued','running','awaiting_review') ORDER BY created_at DESC LIMIT 1").bind(topicId).first();
+      if (existing) return json({ run: parseRun(existing), existed: true });
+      const id = uid(), t = now();
+      await db.prepare('INSERT INTO runs (id, topic_id, status, stage, round, feedback, state, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?)')
+        .bind(id, topicId, 'queued', 'gather', '', '{}', t, t).run();
+      const row = await db.prepare('SELECT * FROM runs WHERE id = ?').bind(id).first();
+      return json({ run: parseRun(row) }, 201);
+    }
+
+    // POST /api/pipeline/auto —— 一键接单：把选题库里「还没成稿 / 没在跑」的题批量排进流水线
+    if (request.method === 'POST' && parts.length === 2 && parts[0] === 'pipeline' && parts[1] === 'auto') {
+      const body = await readBody(request);
+      const limit = Math.min(Math.max(Number(body.limit) || 3, 1), 8);
+      const rows = await db.prepare(`SELECT t.* FROM topics t
+        WHERE t.confirmed = 0 AND NOT EXISTS (
+          SELECT 1 FROM runs r WHERE r.topic_id = t.id AND r.status IN ('queued','running','awaiting_review')
+        ) ORDER BY CASE t.source WHEN 'mother' THEN 0 WHEN 'material' THEN 1 WHEN 'keyword' THEN 2 ELSE 3 END, t.created_at DESC LIMIT ?`).bind(limit).all();
+      const t = now(), created = [];
+      for (const tp of (rows.results || [])) {
+        // 已经有成稿且没被打回的就不重复占资源
+        if (tp.draft_status === 'ready' && tp.script) continue;
+        const id = uid();
+        await db.prepare('INSERT INTO runs (id, topic_id, status, stage, round, feedback, state, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?)')
+          .bind(id, tp.id, 'queued', 'gather', '', '{}', t, t).run();
+        created.push({ runId: id, topicId: tp.id, title: tp.title });
+      }
+      return json({ created, active: await activeRunCount() }, 201);
+    }
+
+    // POST /api/pipeline/tick —— 推进一步（前端循环调用；每次只做一个阶段，避免单请求超时）
+    if (request.method === 'POST' && parts.length === 2 && parts[0] === 'pipeline' && parts[1] === 'tick') {
+      const body = await readBody(request);
+      let row = body.runId
+        ? await db.prepare('SELECT * FROM runs WHERE id = ?').bind(body.runId).first()
+        : await db.prepare("SELECT * FROM runs WHERE status IN ('queued','running') ORDER BY updated_at ASC LIMIT 1").first();
+      if (!row) return json({ run: null, active: 0 });
+      const topic = await db.prepare('SELECT * FROM topics WHERE id = ?').bind(row.topic_id).first();
+      if (!topic) {
+        await db.prepare("UPDATE runs SET status = 'failed', updated_at = ? WHERE id = ?").bind(now(), row.id).run();
+        return json({ run: parseRun(await db.prepare('SELECT * FROM runs WHERE id = ?').bind(row.id).first()), active: await activeRunCount() });
+      }
+      const { profile, notes, prefs } = await loadProfileNotes(db, 30);
+      const run = parseRun(row);
+      if (run.status === 'queued') run.status = 'running';
+      const next = await runStep({ db, env, callAI, topic: serializeTopic(topic), run, profile, notes, prefs });
+      await db.prepare('UPDATE runs SET stage = ?, status = ?, round = ?, feedback = ?, state = ?, updated_at = ?, finished_at = ? WHERE id = ?')
+        .bind(next.stage, next.status, next.round, next.feedback || '', JSON.stringify(next.state || {}), now(), next.finished_at || null, row.id).run();
+      const fresh = await db.prepare('SELECT * FROM runs WHERE id = ?').bind(row.id).first();
+      return json({ run: parseRun(fresh), active: await activeRunCount() });
+    }
+
+    // POST /api/pipeline/runs/:id/review —— 验收（approve）或打回重跑（reject）
+    if (request.method === 'POST' && parts.length === 4 && parts[0] === 'pipeline' && parts[1] === 'runs' && parts[3] === 'review') {
+      const row = await db.prepare('SELECT * FROM runs WHERE id = ?').bind(parts[2]).first();
+      if (!row) return fail('流水线记录不存在', 404);
+      const run = parseRun(row);
+      const body = await readBody(request);
+      const topic = await db.prepare('SELECT * FROM topics WHERE id = ?').bind(run.topic_id).first();
+      if (!topic) return fail('选题已不存在', 404);
+      const a = run.state?.artifacts || {};
+      const t = now();
+      if (body.action === 'retry') {
+        await db.prepare("UPDATE runs SET status = 'running', updated_at = ? WHERE id = ?").bind(t, run.id).run();
+        return json({ ok: true, run: parseRun(await db.prepare('SELECT * FROM runs WHERE id = ?').bind(run.id).first()) });
+      }
+      if (body.action === 'approve') {
+        const crit = a.critique || {};
+        const reviewText = [
+          `流水线自检 ${crit.score || 0} 分 · ${crit.pass ? '门槛通过' : '未过线但仍交付'}（第 ${run.round} 轮）`,
+          crit.summary || '',
+          crit.rules?.issues?.length ? '硬规则：' + crit.rules.issues.map(i => i.msg).join('；') : ''
+        ].filter(Boolean).join('\n');
+        await db.prepare(`UPDATE topics SET angle = ?, script = ?, review = ?, draft_status = 'ready', draft_error = '', confirmed = 1, draft_at = ?, updated_at = ? WHERE id = ?`)
+          .bind(a.angle || topic.angle || '', a.script || topic.script || '', reviewText, t, t, topic.id).run();
+        await db.prepare("UPDATE runs SET status = 'approved', finished_at = ?, updated_at = ? WHERE id = ?").bind(t, t, run.id).run();
+        return json({ ok: true, run: parseRun(await db.prepare('SELECT * FROM runs WHERE id = ?').bind(run.id).first()) });
+      }
+      // reject / rerun：记下意见 → 变成长期偏好 → 从指定层重跑
+      const message = String(body.message || '').trim();
+      const level = ['topic', 'angle', 'voice'].includes(body.level) ? body.level : 'voice';
+      if (message) await savePreference(db, { scope: level === 'voice' ? 'voice' : 'angle', rule: message, origin: topic.id });
+      const state = run.state || {};
+      state.artifacts = state.artifacts || {};
+      if (level === 'topic') { delete state.artifacts.research; delete state.artifacts.angle; }
+      else if (level === 'angle') { delete state.artifacts.angle; }
+      delete state.artifacts.critique;
+      const nextStage = level === 'topic' ? 'research' : level === 'angle' ? 'angle' : 'revise';
+      await db.prepare("UPDATE runs SET status = 'running', stage = ?, round = 1, feedback = ?, state = ?, finished_at = NULL, updated_at = ? WHERE id = ?")
+        .bind(nextStage, message, JSON.stringify(state), t, run.id).run();
+      return json({ ok: true, run: parseRun(await db.prepare('SELECT * FROM runs WHERE id = ?').bind(run.id).first()) });
+    }
+
+    // DELETE /api/pipeline/runs/:id
+    if (request.method === 'DELETE' && parts.length === 3 && parts[0] === 'pipeline' && parts[1] === 'runs') {
+      await db.prepare('DELETE FROM runs WHERE id = ?').bind(parts[2]).run();
+      return json({ ok: true });
+    }
+
+    // ───────────────── 非阻塞：通用后台推进（打开页面 / 定时调用都可以） ─────────────────
+    if (request.method === 'POST' && parts.length === 2 && parts[0] === 'pipeline' && parts[1] === 'status') {
+      const rows = await db.prepare('SELECT * FROM runs ORDER BY created_at DESC LIMIT 40').all();
+      return json({ runs: (rows.results || []).map(parseRun), active: await activeRunCount() });
     }
 
     // 选题库
@@ -1206,8 +1467,8 @@ export async function onRequest({ request, env }) {
           judgement: String(body.judgement || ''),
           note: String(body.note || '')
         });
-        await runDraftBatch(db, env, [id], { budgetMs: 22000 });
-        return json({ id, title, source }, 201);
+        await enqueueRuns(db, [id]);
+        return json({ id, title, source, queued: true }, 201);
       }
     }
 
@@ -1218,41 +1479,56 @@ export async function onRequest({ request, env }) {
       if (!keyword) return fail('先给一个关键词，比如「自媒体」「vlog」「副业」');
       const { profile, notes, prefs } = await loadProfileNotes(db, 40);
 
-      // 从爆款参考库（accounts.keywords）+ 用户本次输入的关键词，收集要抓的账号
+      // 从对标账号（kind=benchmark）+ 用户本次输入的关键词，收集要抓的账号
       const kwAll = [keyword, ...(String(body.extraKeywords || '').trim().split(/[,，、\s]+/).filter(Boolean))].filter(Boolean);
-      const accountRows = await db.prepare("SELECT * FROM accounts WHERE keywords <> ''").all();
+      const accountRows = await db.prepare("SELECT * FROM accounts WHERE kind = 'benchmark'").all();
       const libs = (accountRows.results || []).map(a => ({
         id: a.id, nickname: a.nickname || a.home_url || '未命名',
         platform: a.platform, home_url: a.home_url, sec_uid: a.sec_uid,
         keywords: String(a.keywords || '').split(/[,，、]/).map(s => s.trim()).filter(Boolean)
       }));
-      // 命中的爆款库账号：其 keywords 与本次关键词有交集，或全部纳入当样本池
-      const libKeywordSet = libs.flatMap(l => l.keywords);
+      // 命中的对标账号：其 keywords 与本次关键词有交集，或全部纳入当样本池
       const hitLibs = libs.filter(l => l.keywords.some(k => kwAll.some(t => t.includes(k) || k.includes(t))));
       const targetLibs = hitLibs.length ? hitLibs : libs;
 
-      // 免登录拉这些账号近一周作品，按互动排序取高互动样本
+      // 样本池：① 优先用对标账号已入库的作品（免登录作品列表抓不到时的主力）；② 能抓到就补抓
       const samples = [];
       const since1w = Date.now() - 7 * 86400000;
+      const pushSample = (w, authorName) => {
+        const s = w.stats || {};
+        const heat = (s.likes || 0) + (s.favorites || 0) * 2 + (s.comments || 0) * 3 + (s.shares || 0) * 4;
+        if (!heat) return;
+        samples.push({
+          title: w.title || w.caption || '', caption: w.caption || '', author: w.author || authorName,
+          likes: s.likes || 0, favorites: s.favorites || 0, comments: s.comments || 0, shares: s.shares || 0, heat
+        });
+      };
       for (const acc of targetLibs.slice(0, 6)) {
+        const stored = await db.prepare('SELECT * FROM contents WHERE account_id = ? ORDER BY publish_at DESC LIMIT 60').bind(acc.id).all();
+        for (const c of (stored.results || [])) {
+          let stats = {};
+          try { stats = JSON.parse(c.public_stats || '{}'); } catch {}
+          pushSample({ title: c.title, caption: c.caption, author: c.author, stats }, acc.nickname);
+        }
         let res;
         try { res = await fetchAccountWorks({ platform: acc.platform, url: acc.home_url, secUid: acc.sec_uid, limit: acc.fetch_limit || 30, env }); }
         catch { continue; }
         if (!res.ok) continue;
         for (const w of res.works || []) {
-          if (!w.publish_at || Date.parse(w.publish_at) < since1w) continue; // 只要近一周
-          const s = w.stats || {};
-          const heat = (s.likes || 0) + (s.favorites || 0) * 2 + (s.comments || 0) * 3 + (s.shares || 0) * 4;
-          samples.push({
-            title: w.title || w.caption || '', caption: w.caption || '', author: w.author || acc.nickname,
-            likes: s.likes || 0, favorites: s.favorites || 0, comments: s.comments || 0, shares: s.shares || 0, heat
-          });
+          if (!w.publish_at || Date.parse(w.publish_at) < since1w) continue; // 抓到的只取近一周
+          pushSample(w, acc.nickname);
         }
       }
-      samples.sort((a, b) => b.heat - a.heat);
-      const topSamples = samples.slice(0, 12);
+      // 去重（同标题只留热度最高的）
+      const seen = new Set();
+      const dedup = samples.sort((a, b) => b.heat - a.heat).filter(s => {
+        const k = (s.title || s.caption || '').slice(0, 24);
+        if (!k || seen.has(k)) return false;
+        seen.add(k); return true;
+      });
+      const topSamples = dedup.slice(0, 12);
       if (!topSamples.length) {
-        return fail('没抓到爆款参考库近一周的样本：请先去「绑定账号」填 1–3 个领域爆款账号（主页链接 + 关键词），再回来抓', 502);
+        return fail('对标账号里还没有可用样本：去「对标账号」添加 1–3 个对标账号，并在卡片里粘贴几条它近期爆款的作品链接（系统会自动扒标题/互动/结构），再回来抓', 502);
       }
 
       // 组装给 AI 的爆款样本（只留标题/文案/互动，控制上下文）
@@ -1321,8 +1597,8 @@ ${sampleText}
         });
         created.push(id);
       }
-      const draft = await runDraftBatch(db, env, created, { maxItems: 2, budgetMs: 20000 });
-      return json({ created: created.length, draftDone: draft.done, pendingDrafts: draft.remaining }, 201);
+      const queued = await enqueueRuns(db, created);
+      return json({ created: created.length, queued }, 201);
     }
 
     // POST /api/topics/draft-batch —— 批量补齐待生成/失败的逐字稿
@@ -1371,7 +1647,7 @@ ${sampleText}
         created.push({ id, title });
       }
       if (!created.length) return fail('AI 未返回可用选题，请稍后重试');
-      await runDraftBatch(db, env, created.map(c => c.id), { maxItems: 2, budgetMs: 20000 });
+      await enqueueRuns(db, created.map(c => c.id));
       return json({ created }, 201);
     }
 

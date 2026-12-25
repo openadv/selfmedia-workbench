@@ -340,3 +340,14 @@ tr.work-older { opacity: .8; }
 .stale-hint { font-size: 11px; color: var(--amber); background: rgba(255,180,80,.08); border: 1px dashed rgba(255,180,80,.3); border-radius: 8px; padding: 8px 10px; margin-bottom: 12px; }
 
 @media (max-width: 700px) { .deep-grid { grid-template-columns: 1fr; } .funnel-row { grid-template-columns: repeat(2, 1fr); } }
+
+/* 流水线：阶段进度、标签、待发日历点 */
+.tag.red { color: #ff9a9a; background: rgba(255, 90, 90, .12); border-color: rgba(255, 90, 90, .35); }
+.run-steps { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 14px; }
+.run-step { display: flex; align-items: center; gap: 5px; padding: 5px 9px; border-radius: 999px; border: 1px solid var(--line-2); font-size: 11px; color: var(--muted); background: rgba(255, 255, 255, .03); }
+.run-step .n { width: 16px; height: 16px; border-radius: 50%; display: grid; place-items: center; font-size: 10px; background: rgba(255, 255, 255, .08); color: var(--sub); }
+.run-step.done { color: var(--green, #6ee7a8); border-color: rgba(110, 231, 168, .35); }
+.run-step.done .n { background: rgba(110, 231, 168, .2); color: #6ee7a8; }
+.run-step.now { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
+.run-step.now .n { background: var(--accent); color: #08101f; }
+.cal-dot.todo { background: rgba(110, 231, 168, .18); color: #9df3c4; }
