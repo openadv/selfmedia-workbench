@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS contents (
   transcript TEXT NOT NULL DEFAULT '',
   author TEXT NOT NULL DEFAULT '',
   public_stats TEXT NOT NULL DEFAULT '{}',
+  account_id TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   FOREIGN KEY (platform) REFERENCES platforms(id)
@@ -130,6 +131,7 @@ CREATE TABLE IF NOT EXISTS topics (
   id TEXT PRIMARY KEY,
   title TEXT NOT NULL,
   source TEXT NOT NULL DEFAULT 'dialogue',
+  category TEXT NOT NULL DEFAULT '',
   status TEXT NOT NULL DEFAULT 'pooled',
   evidence TEXT NOT NULL DEFAULT '',
   judgement TEXT NOT NULL DEFAULT '',
@@ -167,6 +169,22 @@ CREATE INDEX IF NOT EXISTS idx_snapshots_content ON snapshots(content_id, filled
 CREATE INDEX IF NOT EXISTS idx_snapshots_platform_window ON snapshots(platform, window, filled_at);
 CREATE INDEX IF NOT EXISTS idx_contents_platform_publish ON contents(platform, publish_at);
 CREATE INDEX IF NOT EXISTS idx_diagnoses_content ON diagnoses(content_id, created_at);
+
+-- 绑定的账号（免登录抓作品列表用）：填主页链接或 sec_uid，按账号发布节奏定时/按需刷新
+CREATE TABLE IF NOT EXISTS accounts (
+  id TEXT PRIMARY KEY,
+  platform TEXT NOT NULL DEFAULT 'douyin',
+  nickname TEXT NOT NULL DEFAULT '',
+  home_url TEXT NOT NULL DEFAULT '',
+  sec_uid TEXT NOT NULL DEFAULT '',
+  fetch_limit INTEGER NOT NULL DEFAULT 30,
+  keywords TEXT NOT NULL DEFAULT '',
+  last_fetched_at TEXT,
+  last_error TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_accounts_platform ON accounts(platform, updated_at);
 
 INSERT OR IGNORE INTO platforms (id, name, fields_json, updated_at) VALUES
 ('douyin', '抖音',

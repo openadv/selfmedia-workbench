@@ -1,10 +1,10 @@
 import { diagnose, getWindow, DEFAULT_CONFIG } from '../../lib/diagnose.js';
 import { callAI, modelStatus, DEFAULT_PROFILE, BUILTIN_CRITERIA } from '../../lib/ai.js';
 import { fetchHotlists, CACHE_TTL_MS, parseVerdicts } from '../../lib/hotlist.js';
-import { generateTopicDraft, generateRevision, parseTopicList, firstCover, patchSentence } from '../../lib/draft.js';
+import { generateTopicDraft, generateRevision, parseTopicList, parseKeywordDraft, firstCover, patchSentence } from '../../lib/draft.js';
 import { generateDeepDiagnose } from '../../lib/deep-diagnose.js';
 import { parseVideoLink, extractVideoUrl, detectPlatformFromUrl } from '../../lib/ingest.js';
-import { fetchPublicData } from '../../lib/fetch-public.js';
+import { fetchPublicData, fetchAccountWorks } from '../../lib/fetch-public.js';
 
 const json = (data, status = 200) => new Response(JSON.stringify(data), {
   status,
@@ -13,6 +13,10 @@ const json = (data, status = 200) => new Response(JSON.stringify(data), {
 const fail = (message, status = 400) => json({ error: message }, status);
 const now = () => new Date().toISOString();
 const uid = () => crypto.randomUUID();
+
+// 选题固定类目：每条选题必须归一类，前端按类筛选。用户可按账号定位增删。
+const TOPIC_CATEGORIES = ['生活', '时政', '科技', '财经', '知识', '美食', '情感', '方法论', '其他'];
+const isValidCategory = (c) => !c || TOPIC_CATEGORIES.includes(c);
 
 const NEW_TABLES = [
   `CREATE TABLE IF NOT EXISTS notes (
@@ -51,6 +55,7 @@ const NEW_TABLES = [
   )`,
   `CREATE TABLE IF NOT EXISTS topics (
     id TEXT PRIMARY KEY, title TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'dialogue',
+    category TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'pooled', evidence TEXT NOT NULL DEFAULT '',
     judgement TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '',
     platform TEXT NOT NULL DEFAULT '', hot_id TEXT NOT NULL DEFAULT '',
@@ -65,6 +70,14 @@ const NEW_TABLES = [
   `CREATE TABLE IF NOT EXISTS preferences (
     id TEXT PRIMARY KEY, scope TEXT NOT NULL DEFAULT 'voice', rule TEXT NOT NULL,
     replacement TEXT NOT NULL DEFAULT '', origin TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS accounts (
+    id TEXT PRIMARY KEY, platform TEXT NOT NULL DEFAULT 'douyin',
+    nickname TEXT NOT NULL DEFAULT '', home_url TEXT NOT NULL DEFAULT '',
+    sec_uid TEXT NOT NULL DEFAULT '', fetch_limit INTEGER NOT NULL DEFAULT 30,
+    keywords TEXT NOT NULL DEFAULT '',
+    last_fetched_at TEXT, last_error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
   )`
 ];
 
@@ -80,7 +93,12 @@ const TOPIC_EXTRA_COLUMNS = [
   ['cover_template', "TEXT NOT NULL DEFAULT 'bold'"],
   ['cover_ratio', "TEXT NOT NULL DEFAULT '3:4'"],
   ['confirmed', 'INTEGER NOT NULL DEFAULT 0'],
-  ['revision_count', 'INTEGER NOT NULL DEFAULT 0']
+  ['revision_count', 'INTEGER NOT NULL DEFAULT 0'],
+  ['category', "TEXT NOT NULL DEFAULT ''"]
+];
+
+const ACCOUNT_EXTRA_COLUMNS = [
+  ['keywords', "TEXT NOT NULL DEFAULT ''"]
 ];
 
 const CONTENT_EXTRA_COLUMNS = [
@@ -89,7 +107,8 @@ const CONTENT_EXTRA_COLUMNS = [
   ['caption', "TEXT NOT NULL DEFAULT ''"],
   ['transcript', "TEXT NOT NULL DEFAULT ''"],
   ['author', "TEXT NOT NULL DEFAULT ''"],
-  ['public_stats', "TEXT NOT NULL DEFAULT '{}'"]
+  ['public_stats', "TEXT NOT NULL DEFAULT '{}'"],
+  ['account_id', "TEXT NOT NULL DEFAULT ''"]
 ];
 const DIAGNOSIS_EXTRA_COLUMNS = [
   ['deep_json', 'TEXT']
@@ -99,7 +118,7 @@ const schemaReady = new WeakSet();
 async function ensureSchema(db) {
   if (schemaReady.has(db)) return;
   for (const sql of NEW_TABLES) await db.prepare(sql).run();
-  for (const [table, extra] of [['topics', TOPIC_EXTRA_COLUMNS], ['contents', CONTENT_EXTRA_COLUMNS], ['diagnoses', DIAGNOSIS_EXTRA_COLUMNS]]) {
+  for (const [table, extra] of [['topics', TOPIC_EXTRA_COLUMNS], ['contents', CONTENT_EXTRA_COLUMNS], ['diagnoses', DIAGNOSIS_EXTRA_COLUMNS], ['accounts', ACCOUNT_EXTRA_COLUMNS]]) {
     let cols = [];
     try {
       const info = await db.prepare(`PRAGMA table_info(${table})`).all();
@@ -219,6 +238,145 @@ async function saveIngestedContent(db, { body, url, parsed, env }) {
   return { content: serializeContent(content), autoSnapshot, source: parsed?._source || '' };
 }
 
+// 把抓到的账号作品列表逐条去重入库（contents）。
+// 以 video_url 去重：已存在则刷新公开数据，否则新建。默认只为「最近 1 周」内的作品自动生成快照，
+// 历史作品只存公开数据、点开再看时再刷新，避免一上来就给几十条全量做漏斗诊断。
+async function upsertAccountWorks(db, { account, works, env }) {
+  const platform = account.platform;
+  const platformRow = await db.prepare('SELECT * FROM platforms WHERE id = ?').bind(platform).first();
+  if (!platformRow) return { created: 0, refreshed: 0, skipped: works.length, reason: `平台 ${platform} 不存在` };
+  const allowed = new Set(parseFields(platformRow).map(f => f.key));
+  const settingRow = await db.prepare("SELECT value FROM settings WHERE key = 'diagnose_config'").first();
+  let config = DEFAULT_CONFIG;
+  try { config = { ...DEFAULT_CONFIG, ...JSON.parse(settingRow?.value || '{}') }; } catch {}
+
+  const since1w = new Date(Date.now() - 7 * 86400000).toISOString();
+  let created = 0, refreshed = 0, snapshotted = 0;
+  for (const w of works) {
+    const videoUrl = w.video_url || '';
+    const caption = String(w.caption || '').trim();
+    const title = String(w.title || '').trim() || caption.slice(0, 30) || '未命名视频';
+    const publishAt = w.publish_at || now();
+    const publicStats = w.stats || {};
+    const t = now();
+    let contentId = null;
+    if (videoUrl) {
+      const dup = await db.prepare('SELECT id FROM contents WHERE video_url = ? LIMIT 1').bind(videoUrl).first();
+      if (dup) contentId = dup.id;
+    }
+    if (contentId) {
+      await db.prepare(`UPDATE contents SET title = ?, caption = ?, video_url = ?, cover_url = ?, author = ?, public_stats = ?, publish_at = ?, account_id = ?, updated_at = ? WHERE id = ?`)
+        .bind(title, caption, videoUrl, w.cover_url || '', w.author || '', JSON.stringify(publicStats), publishAt, account.id, t, contentId).run();
+      refreshed++;
+    } else {
+      contentId = uid();
+      await db.prepare(`INSERT INTO contents
+        (id, title, platform, publish_at, status, note, video_url, cover_url, caption, transcript, author, public_stats, account_id, created_at, updated_at)
+        VALUES (?, ?, ?, ?, 'published', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .bind(contentId, title, platform, publishAt, '账号作品抓取', videoUrl, w.cover_url || '', caption, w.transcript || '', w.author || '', JSON.stringify(publicStats), account.id, t, t).run();
+      created++;
+    }
+    // 只为最近 1 周的作品自动生成快照（带漏斗诊断）；历史作品等点开再刷新
+    if (Object.keys(publicStats).length && publishAt >= since1w) {
+      const metrics = {};
+      for (const [k, v] of Object.entries(publicStats)) if (allowed.has(k) && Number.isFinite(v)) metrics[k] = v;
+      if (Object.keys(metrics).length) {
+        await insertSnapshotWithReport(db, { id: contentId, platform, publish_at: publishAt }, metrics, t, config);
+        snapshotted++;
+      }
+    }
+  }
+  return { created, refreshed, snapshotted, total: works.length };
+}
+
+// 保存账号配置并立即抓一次作品列表。limit 缺省 30；nickname 可由用户手填，或由抓取结果回填。
+// keywords（爆款参考库）：逗号分隔的搜索关键词，供「关键词扒爆款」选题用，免登录拉这些账号近一周高互动作品
+async function saveAndFetchAccount(db, { body, env }) {
+  const platform = ['douyin', 'bilibili'].includes(String(body.platform || '').trim()) ? String(body.platform).trim() : 'douyin';
+  const url = String(body.url || body.home_url || '').trim();
+  const secUid = String(body.sec_uid || '').trim();
+  if (!url && !secUid) throw Object.assign(new Error('请填账号主页链接或 sec_uid'), { status: 400 });
+  const fetchLimit = Math.min(Math.max(Number(body.fetch_limit) || 30, 1), 60);
+  const nickname = String(body.nickname || '').trim();
+  const keywords = String(body.keywords || '').trim();
+  const t = now();
+  const acctId = String(body.id || '').trim() || uid();
+  const exists = await db.prepare('SELECT id FROM accounts WHERE id = ?').bind(acctId).first();
+  if (exists) {
+    await db.prepare('UPDATE accounts SET platform = ?, nickname = ?, home_url = ?, sec_uid = ?, fetch_limit = ?, keywords = ?, updated_at = ? WHERE id = ?')
+      .bind(platform, nickname, url, secUid, fetchLimit, keywords, t, acctId).run();
+  } else {
+    await db.prepare('INSERT INTO accounts (id, platform, nickname, home_url, sec_uid, fetch_limit, keywords, last_error, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .bind(acctId, platform, nickname, url, secUid, fetchLimit, keywords, '', t, t).run();
+  }
+  const account = { id: acctId, platform, home_url: url, sec_uid: secUid, fetch_limit: fetchLimit };
+  // 抓作品列表
+  let fetchResult;
+  try {
+    fetchResult = await fetchAccountWorks({ platform, url, secUid, limit: fetchLimit, env });
+  } catch (e) {
+    fetchResult = { ok: false, code: 'FEED_ERROR', reason: String(e?.message || e).slice(0, 120) };
+  }
+  if (!fetchResult.ok) {
+    await db.prepare('UPDATE accounts SET last_error = ?, updated_at = ? WHERE id = ?').bind(fetchResult.reason || fetchResult.code, now(), acctId).run();
+    const row = await db.prepare('SELECT * FROM accounts WHERE id = ?').bind(acctId).first();
+    return json({ account: row, fetched: false, works: 0, created: 0, refreshed: 0, snapshotted: 0, warning: fetchResult.reason || fetchResult.code }, 201);
+  }
+  const works = fetchResult.works || [];
+  const sync = await upsertAccountWorks(db, { account, works, env });
+  const finalNickname = nickname || works[0]?.author || nickname;
+  await db.prepare('UPDATE accounts SET sec_uid = ?, nickname = ?, last_fetched_at = ?, last_error = ?, updated_at = ? WHERE id = ?')
+    .bind(fetchResult.secUid || secUid, finalNickname, now(), '', now(), acctId).run();
+  const row = await db.prepare('SELECT * FROM accounts WHERE id = ?').bind(acctId).first();
+  return json({ account: row, fetched: true, works: works.length, ...sync }, 201);
+}
+
+// 重新抓取某个账号最近的作品列表（更新已有数据 + 新增），并按节奏记录 last_fetched_at
+async function refreshAccount(db, accountId, env) {
+  const account = await db.prepare('SELECT * FROM accounts WHERE id = ?').bind(accountId).first();
+  if (!account) return null;
+  const fetchResult = await fetchAccountWorks({ platform: account.platform, url: account.home_url, secUid: account.sec_uid, limit: account.fetch_limit, env });
+  if (!fetchResult.ok) {
+    await db.prepare('UPDATE accounts SET last_error = ?, updated_at = ? WHERE id = ?').bind(fetchResult.reason || fetchResult.code, now(), accountId).run();
+    return { ok: false, reason: fetchResult.reason || fetchResult.code };
+  }
+  const works = fetchResult.works || [];
+  const sync = await upsertAccountWorks(db, { account, works, env });
+  await db.prepare('UPDATE accounts SET sec_uid = ?, last_fetched_at = ?, last_error = ?, updated_at = ? WHERE id = ?')
+    .bind(fetchResult.secUid || account.sec_uid, now(), '', now(), accountId).run();
+  return { ok: true, works: works.length, ...sync };
+}
+
+// 单条作品点开时按需刷新：重抓这一条的公开数据并生成快照（含历史作品）
+async function refreshOneWorkPublic(db, content, env) {
+  const url = content.video_url || '';
+  if (!url) return null;
+  const r = await fetchPublicData({ url, platform: content.platform, env });
+  if (!r.ok) return null;
+  const parsed = r.parsed;
+  const publicStats = parsed?.stats || {};
+  const t = now();
+  const caption = String(content.caption || '').trim() || parsed?.caption || '';
+  await db.prepare('UPDATE contents SET caption = ?, video_url = ?, cover_url = ?, author = ?, public_stats = ?, updated_at = ? WHERE id = ?')
+    .bind(caption, parsed?.video_url || url, parsed?.cover_url || content.cover_url, parsed?.author || content.author, JSON.stringify(publicStats), t, content.id).run();
+  let autoSnapshot = false;
+  if (Object.keys(publicStats).length) {
+    const platformRow = await db.prepare('SELECT * FROM platforms WHERE id = ?').bind(content.platform).first();
+    const allowed = new Set(parseFields(platformRow || {}).map(f => f.key));
+    const metrics = {};
+    for (const [k, v] of Object.entries(publicStats)) if (allowed.has(k) && Number.isFinite(v)) metrics[k] = v;
+    const settingRow = await db.prepare("SELECT value FROM settings WHERE key = 'diagnose_config'").first();
+    let config = DEFAULT_CONFIG;
+    try { config = { ...DEFAULT_CONFIG, ...JSON.parse(settingRow?.value || '{}') }; } catch {}
+    if (Object.keys(metrics).length) {
+      await insertSnapshotWithReport(db, { id: content.id, platform: content.platform, publish_at: content.publish_at }, metrics, t, config);
+      autoSnapshot = true;
+    }
+  }
+  const fresh = await db.prepare('SELECT * FROM contents WHERE id = ?').bind(content.id).first();
+  return { content: serializeContent(fresh), autoSnapshot };
+}
+
 async function loadPreferences(db) {
   const r = await db.prepare('SELECT * FROM preferences ORDER BY created_at DESC LIMIT 60').all();
   return r.results || [];
@@ -255,13 +413,13 @@ async function loadProfileNotes(db, noteLimit = 40) {
   };
 }
 
-async function createTopic(db, { title, source = 'dialogue', evidence = '', judgement = '', note = '', platform = '', hotId = '' }) {
+async function createTopic(db, { title, source = 'dialogue', category = '', evidence = '', judgement = '', note = '', platform = '', hotId = '' }) {
   const id = uid(), t = now();
   await db.prepare(`INSERT INTO topics
-    (id, title, source, status, evidence, judgement, note, platform, hot_id, project_id,
+    (id, title, source, category, status, evidence, judgement, note, platform, hot_id, project_id,
      angle, script, review, cover_texts, draft_status, draft_error, draft_at, created_at, updated_at)
-    VALUES (?, ?, ?, 'pooled', ?, ?, ?, ?, ?, '', '', '', '', '[]', 'pending', '', NULL, ?, ?)`)
-    .bind(id, title, source, evidence, judgement, note, platform, hotId, t, t).run();
+    VALUES (?, ?, ?, ?, 'pooled', ?, ?, ?, ?, ?, '', '', '', '', '[]', 'pending', '', NULL, ?, ?)`)
+    .bind(id, title, source, category, evidence, judgement, note, platform, hotId, t, t).run();
   return id;
 }
 
@@ -378,7 +536,7 @@ export async function onRequest({ request, env }) {
 
     // GET /api/bootstrap
     if (request.method === 'GET' && (parts.length === 0 || (parts.length === 1 && parts[0] === 'bootstrap'))) {
-      const [platformRows, settingRows, contentRows, snapshotRows, diagnosisRows, noteRows, projectRows, versionRows, chatRows, profileRows, topicRows, prefRows] = await Promise.all([
+      const [platformRows, settingRows, contentRows, snapshotRows, diagnosisRows, noteRows, projectRows, versionRows, chatRows, profileRows, topicRows, prefRows, accountRows] = await Promise.all([
         db.prepare('SELECT * FROM platforms ORDER BY rowid').all(),
         db.prepare('SELECT * FROM settings').all(),
         db.prepare('SELECT * FROM contents ORDER BY publish_at DESC, created_at DESC').all(),
@@ -390,7 +548,8 @@ export async function onRequest({ request, env }) {
         db.prepare('SELECT * FROM chats ORDER BY created_at ASC').all(),
         db.prepare('SELECT * FROM profile').all(),
         db.prepare('SELECT * FROM topics ORDER BY created_at DESC').all(),
-        db.prepare('SELECT * FROM preferences ORDER BY created_at DESC LIMIT 120').all()
+        db.prepare('SELECT * FROM preferences ORDER BY created_at DESC LIMIT 120').all(),
+        db.prepare('SELECT * FROM accounts ORDER BY updated_at DESC').all()
       ]);
       const platforms = (platformRows.results || []).map(r => ({
         id: r.id, name: r.name, fields: parseFields(r),
@@ -451,11 +610,13 @@ export async function onRequest({ request, env }) {
       const hotlist = await getHotlistState(db, env);
       return json({
         platforms, diagnoseConfig, contents, overview,
+        topicCategories: TOPIC_CATEGORIES,
         notes: noteRows.results || [],
         projects,
         topics: (topicRows.results || []).map(serializeTopic),
         pendingDrafts: (topicRows.results || []).filter(t => t.draft_status !== 'ready').length,
         preferences: prefRows.results || [],
+        accounts: (accountRows.results || []).map(a => ({ ...a })),
         topicChats,
         hotlist,
         profile,
@@ -652,6 +813,55 @@ export async function onRequest({ request, env }) {
       }
       const fresh = await db.prepare('SELECT * FROM contents WHERE id = ?').bind(contentRow.id).first();
       return json({ content: serializeContent(fresh), autoSnapshot, source: parsed?._source || r.source || 'direct' });
+    }
+
+    // 绑定账号（免登录抓作品列表）：POST /api/accounts 保存配置并立即抓一次
+    if (parts.length === 1 && parts[0] === 'accounts') {
+      if (request.method === 'GET') {
+        const rows = await db.prepare('SELECT * FROM accounts ORDER BY updated_at DESC').all();
+        return json({ accounts: rows.results || [] });
+      }
+      if (request.method === 'POST') {
+        const body = await readBody(request);
+        const r = await saveAndFetchAccount(db, { body, env });
+        return r;
+      }
+    }
+
+    if (parts.length === 2 && parts[0] === 'accounts') {
+      const id = parts[1];
+      if (request.method === 'DELETE') {
+        await db.prepare('DELETE FROM accounts WHERE id = ?').bind(id).run();
+        return json({ ok: true });
+      }
+      if (request.method === 'PATCH') {
+        const body = await readBody(request);
+        const cur = await db.prepare('SELECT * FROM accounts WHERE id = ?').bind(id).first();
+        if (!cur) return fail('账号不存在', 404);
+        const nextNick = body.nickname !== undefined ? String(body.nickname).trim() : cur.nickname;
+        const nextKw = body.keywords !== undefined ? String(body.keywords).trim() : cur.keywords;
+        await db.prepare('UPDATE accounts SET keywords = ?, nickname = ?, updated_at = ? WHERE id = ?')
+          .bind(nextKw, nextNick, now(), id).run();
+        const row = await db.prepare('SELECT * FROM accounts WHERE id = ?').bind(id).first();
+        return json({ account: row });
+      }
+    }
+
+    // POST /api/accounts/:id/refresh —— 按发布节奏重新拉最近作品列表
+    if (request.method === 'POST' && parts.length === 3 && parts[0] === 'accounts' && parts[2] === 'refresh') {
+      const r = await refreshAccount(db, parts[1], env);
+      if (!r) return fail('账号不存在', 404);
+      if (!r.ok) return fail(r.reason || '抓取失败', 502);
+      return json({ ok: true, ...r });
+    }
+
+    // POST /api/accounts/:id/works/:contentId/refresh —— 单条（历史）作品点开时按需刷新
+    if (request.method === 'POST' && parts.length === 4 && parts[0] === 'accounts' && parts[2] === 'works' && parts[3] === 'refresh') {
+      const content = await db.prepare('SELECT * FROM contents WHERE id = ?').bind(parts[3]).first();
+      if (!content) return fail('内容不存在', 404);
+      const r = await refreshOneWorkPublic(db, content, env);
+      if (!r) return fail('这条作品没有可抓的链接，无法刷新', 502);
+      return json(r);
     }
 
     // POST /api/contents
@@ -917,6 +1127,82 @@ export async function onRequest({ request, env }) {
         await runDraftBatch(db, env, [id], { budgetMs: 22000 });
         return json({ id, title, source }, 201);
       }
+    }
+
+    // POST /api/topics/keyword —— 关键词扒爆款：免登录拉爆款参考库近一周高互动作品，AI 扒结构生成原创逐字稿
+    if (parts.length === 2 && parts[0] === 'topics' && parts[1] === 'keyword' && request.method === 'POST') {
+      const body = await readBody(request);
+      const keyword = String(body.keyword || '').trim();
+      if (!keyword) return fail('先给一个关键词，比如「自媒体」「vlog」「副业」');
+      const { profile, notes, prefs } = await loadProfileNotes(db, 40);
+
+      // 从爆款参考库（accounts.keywords）+ 用户本次输入的关键词，收集要抓的账号
+      const kwAll = [keyword, ...(String(body.extraKeywords || '').trim().split(/[,，、\s]+/).filter(Boolean))].filter(Boolean);
+      const accountRows = await db.prepare("SELECT * FROM accounts WHERE keywords <> ''").all();
+      const libs = (accountRows.results || []).map(a => ({
+        id: a.id, nickname: a.nickname || a.home_url || '未命名',
+        platform: a.platform, home_url: a.home_url, sec_uid: a.sec_uid,
+        keywords: String(a.keywords || '').split(/[,，、]/).map(s => s.trim()).filter(Boolean)
+      }));
+      // 命中的爆款库账号：其 keywords 与本次关键词有交集，或全部纳入当样本池
+      const libKeywordSet = libs.flatMap(l => l.keywords);
+      const hitLibs = libs.filter(l => l.keywords.some(k => kwAll.some(t => t.includes(k) || k.includes(t))));
+      const targetLibs = hitLibs.length ? hitLibs : libs;
+
+      // 免登录拉这些账号近一周作品，按互动排序取高互动样本
+      const samples = [];
+      const since1w = Date.now() - 7 * 86400000;
+      for (const acc of targetLibs.slice(0, 6)) {
+        let res;
+        try { res = await fetchAccountWorks({ platform: acc.platform, url: acc.home_url, secUid: acc.sec_uid, limit: acc.fetch_limit || 30, env }); }
+        catch { continue; }
+        if (!res.ok) continue;
+        for (const w of res.works || []) {
+          if (!w.publish_at || Date.parse(w.publish_at) < since1w) continue; // 只要近一周
+          const s = w.stats || {};
+          const heat = (s.likes || 0) + (s.favorites || 0) * 2 + (s.comments || 0) * 3 + (s.shares || 0) * 4;
+          samples.push({
+            title: w.title || w.caption || '', caption: w.caption || '', author: w.author || acc.nickname,
+            likes: s.likes || 0, favorites: s.favorites || 0, comments: s.comments || 0, shares: s.shares || 0, heat
+          });
+        }
+      }
+      samples.sort((a, b) => b.heat - a.heat);
+      const topSamples = samples.slice(0, 12);
+      if (!topSamples.length) {
+        return fail('没抓到爆款参考库近一周的样本：请先去「绑定账号」填 1–3 个领域爆款账号（主页链接 + 关键词），再回来抓', 502);
+      }
+
+      // 组装给 AI 的爆款样本（只留标题/文案/互动，控制上下文）
+      const sampleText = topSamples.map((s, i) => `S${i + 1}｜${s.title || s.caption || '（无标题）'}${s.caption ? '｜文案：' + String(s.caption).slice(0, 120) : ''}｜👍${s.likes} ❤${s.favorites} 💬${s.comments} ↗${s.shares}｜${s.author}`).join('\n');
+      const category = isValidCategory(String(body.category || '')) ? String(body.category) : '';
+      const user = `【关键词】${keyword}
+${category ? `【归入类目】${category}\n` : ''}【近期高互动爆款样本（免登录抓取，按互动排序）】
+${sampleText}
+
+请扒这些爆款的结构，再结合我账号的定位（生活记录 / 我如何做自媒体）与已记录素材，写一条「既有爆款底子、又是我原创」的选题与逐字稿。`;
+      const result = await callAI({ env, stage: 'keyword', profile, notes, prefs, messages: [{ role: 'user', content: user }] });
+      const parsed = parseKeywordDraft(result.text);
+      if (!parsed) return fail('AI 这轮没按要求输出逐字稿，请再点一次', 502);
+      const title = String(parsed.title || '').trim() || `关键词「${keyword}」原创选题`;
+      const evidence = String(parsed.evidence || '').trim();
+      const judgement = String(parsed.judgement || '').trim();
+      const angle = String(parsed.angle || '').trim();
+      const script = String(parsed.script || '').trim();
+      const structureNote = String(parsed.structure || '').trim();
+      const note = `关键词扒爆款 · ${keyword}${structureNote ? '\n【爆款结构】' + structureNote : ''}`;
+
+      const topicId = await createTopic(db, { title, source: 'keyword', category, evidence, judgement, note, hotId: '' });
+      await db.prepare(`UPDATE topics SET angle = ?, script = ?, draft_status = 'ready', draft_at = ?, updated_at = ? WHERE id = ?`)
+        .bind(angle, script, now(), now(), topicId).run();
+      const fresh = await db.prepare('SELECT * FROM topics WHERE id = ?').bind(topicId).first();
+      return json({
+        topic: serializeTopic(fresh),
+        samples: topSamples.length,
+        libraries: targetLibs.length,
+        hit: hitLibs.length,
+        hint: '成稿已就绪，点开确认后入库；不满意可纠偏重写'
+      }, 201);
     }
 
     // POST /api/topics/auto —— AI 主动筛出适合账号的选题并直接成稿

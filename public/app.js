@@ -28,9 +28,11 @@ const state = {
   archiveTab: 'life',
   topicsTab: 'pool',
   topicFilter: 'all',
+  topicCategory: 'all',
   hotPlatform: 'all',
   pipelineProjectId: null,
   pipelineStage: 'topic',
+  expandAccountWorks: {},
   cover: { title: '', subtitle: '', template: 'bold', ratio: '3:4', options: [] },
   topicCover: null,
   reviseLevel: 'angle',
@@ -185,6 +187,7 @@ function renderOverview() {
     <div class="hero-stat"><div class="k">待回填内容</div><div class="v">${num(pending)}</div><div class="s">发布后 1–2h / 当晚 / 次日</div></div>
     <div class="hero-stat"><div class="k">已入母体</div><div class="v">${num(mothers)}</div><div class="s">可作为下一轮选题母体</div></div>
   </div>`;
+  const accounts = renderAccounts();
   const cards = overview.map(p => `<div class="platform-card">
     <div class="pname"><span>${esc(p.name)}</span><span class="tag">${p.content_count_30d} 条</span></div>
     <div class="pstats"><div><span>粉丝</span><b>${num(p.followers)}</b></div><div><span>近30天播放</span><b>${num(p.recent_30d_views)}</b></div></div>
@@ -195,8 +198,61 @@ function renderOverview() {
     <option value="all" ${state.platformFilter === 'all' ? 'selected' : ''}>全部平台</option>
     ${overview.map(p => `<option value="${p.id}" ${state.platformFilter === p.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}
   </select>`;
-  return hero + `<div class="platform-grid">${cards}</div>
+  return hero + accounts + `<div class="platform-grid">${cards}</div>
     <div class="card"><div class="card-head"><h2>全平台作品</h2>${filter}</div>${contentRows(filtered)}</div>`;
+}
+
+// 「账号总览」里绑定账号、免登录抓作品列表，最近 1 周重点展示、历史折叠
+function renderAccounts() {
+  const accounts = state.data.accounts || [];
+  const contents = state.data.contents || [];
+  const nowIso = new Date().toISOString();
+  const weekAgo = new Date(Date.now() - 7 * 86400000).toISOString();
+  const accountCards = accounts.map(a => {
+    const works = contents.filter(c => c.account_id === a.id && c.platform === a.platform);
+    const recent = works.filter(c => c.publish_at >= weekAgo && c.publish_at <= nowIso)
+      .sort((x, y) => (y.publish_at || '').localeCompare(x.publish_at || ''));
+    const older = works.filter(c => !(c.publish_at >= weekAgo))
+      .sort((x, y) => (y.publish_at || '').localeCompare(x.publish_at || ''));
+    const expanded = state.expandAccountWorks?.[a.id];
+    const workRows = (list, highlight) => list.map(c => {
+      const m = c.latest_snapshot?.metrics || c.public_stats || {};
+      const like = c.public_stats?.likes ?? m.likes;
+      const fav = c.public_stats?.favorites ?? m.favorites;
+      const com = c.public_stats?.comments ?? m.comments;
+      const age = c.latest_report ? c.latest_report.dataAgeText : (c.latest_snapshot ? `回填 ${c.latest_snapshot.data_age_minutes} 分钟` : '—');
+      const status = c.latest_report ? '<span class="tag blue">已诊断</span>' : (c.publish_at >= weekAgo ? '<span class="tag amber">待刷新</span>' : '<span class="tag">历史</span>');
+      return `<tr class="${highlight ? 'work-recent' : 'work-older'}" data-content="${c.id}">
+        <td class="title-cell"><button class="linkbtn" data-action="content-detail" data-id="${c.id}">${esc(c.title || '未命名视频')}</button></td>
+        <td>${shortTime(c.publish_at)}</td>
+        <td>${num(like)}</td><td>${num(fav)}</td><td>${num(com)}</td>
+        <td>${esc(age)}</td><td>${status}</td>
+      </tr>`;
+    }).join('');
+    const olderBlock = !older.length ? ''
+      : (expanded
+        ? `<div style="font-size:11px;color:var(--sub);margin:8px 0 4px">更早作品（点开单条会按需刷新）</div>
+          <div class="table-wrap"><table><thead><tr><th>标题</th><th>发布时间</th><th>点赞</th><th>收藏</th><th>评论</th><th>数据年龄</th><th>状态</th></tr></thead><tbody>${workRows(older, false)}</tbody></table></div>`
+        : `<button class="linkbtn" data-action="toggle-account-works" data-id="${a.id}">展开更早 ${older.length} 条 →</button>`);
+    return `<div class="card acct-card">
+      <div class="card-head"><h2>📺 ${esc(a.nickname || a.home_url || '未命名账号')}</h2>
+        <span class="tag ${a.platform === 'douyin' ? 'purple' : 'blue'}">${esc(a.platform)}</span></div>
+      <div class="acct-meta">
+        <span>抓取 ${num(a.fetch_limit || 30)} 条</span>
+        <span>最近更新：${a.last_fetched_at ? shortTime(a.last_fetched_at) : '尚未抓取'}</span>
+        ${a.last_error ? `<span class="acct-err">⚠ ${esc(a.last_error)}</span>` : ''}
+      </div>
+      <div class="form-actions" style="flex-wrap:wrap">
+        <button class="btn sm" data-action="refresh-account" data-id="${a.id}">↻ 刷新最近作品</button>
+        <button class="btn sm" data-action="del-account" data-id="${a.id}">解绑</button>
+      </div>
+      <div style="font-size:12px;color:var(--sub);margin:10px 0 6px"><b>最近 1 周（${recent.length}）</b> · 高亮展示，自动生成诊断快照</div>
+      ${recent.length ? `<div class="table-wrap"><table><thead><tr><th>标题</th><th>发布时间</th><th>点赞</th><th>收藏</th><th>评论</th><th>数据年龄</th><th>状态</th></tr></thead><tbody>${workRows(recent, true)}</tbody></table></div>` : '<div class="empty" style="padding:12px 0">最近 1 周还没有抓到新作品，点「刷新最近作品」按发布节奏更新</div>'}
+      ${olderBlock}
+    </div>`;
+  }).join('');
+  return `<div class="section-band"><h3>已绑定账号（免登录抓作品列表）</h3><button class="btn sm primary" data-action="bind-account">＋ 绑定账号</button></div>
+    ${accountCards || '<div class="card"><div class="empty"><div class="big">📺</div><b>还没绑定账号</b>贴账号主页链接（douyin.com/user/... 形式），系统按发布节奏自动拉最近作品；播放量仍需后台回填。</div></div>'}`;
 }
 
 function renderAnalysis() {
@@ -401,7 +457,7 @@ const HOT_SOURCE_NAMES = {
   tencent: '腾讯新闻', netease: '网易新闻'
 };
 const TOPIC_SOURCE_LABELS = {
-  mother: '母体裂变', dialogue: '对话选题', material: '生活素材', hot: '热榜观察'
+  mother: '母体裂变', dialogue: '对话选题', material: '生活素材', hot: '热榜观察', keyword: '关键词爆款'
 };
 const HOT_VERDICT_LABELS = {
   fit: '可做候选', reference: '仅参考', skipped: '没跟', pooled: '已入选题库', unscreened: '未筛选'
@@ -508,16 +564,24 @@ function getCoverSpec(scope) {
 function renderTopicLib() {
   const topics = state.data.topics || [];
   const hotlist = state.data.hotlist || { items: [] };
+  const categories = state.data.topicCategories || ['生活', '时政', '科技', '财经', '知识', '美食', '情感', '方法论', '其他'];
   const skipped = (hotlist.items || []).filter(i => i.verdict === 'skipped');
   const pending = topics.filter(t => t.status === 'pooled').length;
   const used = topics.filter(t => t.status === 'used').length;
   const ready = topics.filter(t => t.draft_status === 'ready').length;
   const filters = [
     ['all', '全部'], ['mother', '母体裂变'], ['dialogue', '对话选题'],
-    ['material', '生活素材'], ['hot', '热榜观察'], ['used', '已转创作']
+    ['material', '生活素材'], ['hot', '热榜观察'], ['keyword', '关键词爆款'], ['used', '已转创作']
   ];
-  const list = topics.filter(t => state.topicFilter === 'all'
-    || (state.topicFilter === 'used' ? t.status === 'used' : t.source === state.topicFilter));
+  const list = topics.filter(t => {
+    const srcOk = state.topicFilter === 'all'
+      || (state.topicFilter === 'used' ? t.status === 'used' : t.source === state.topicFilter);
+    const catOk = state.topicCategory === 'all' || (t.category || '其他') === state.topicCategory;
+    return srcOk && catOk;
+  });
+  const catTabs = [['all', '全部类目'], ...categories.map(c => [c, c])]
+    .map(([k, l]) => `<button class="sub-tab cat ${state.topicCategory === k ? 'active' : ''}" data-action="topic-category" data-id="${k}">${l}</button>`).join('');
+  const srcColor = (s) => s === 'mother' ? 'green' : s === 'hot' ? 'amber' : s === 'keyword' ? 'pink' : 'purple';
   const rows = list.map(t => {
     const chars = String(t.script || '').replace(/\s+/g, '').length;
     const seconds = Math.round(chars / 4.7);
@@ -525,7 +589,8 @@ function renderTopicLib() {
     <div class="topic-top"><div class="topic-title">${esc(t.title)}</div>
       <div style="display:flex;gap:6px;flex-wrap:wrap">
         ${draftBadge(t)}
-        <span class="tag ${t.source === 'mother' ? 'green' : t.source === 'hot' ? 'amber' : 'purple'}">${esc(TOPIC_SOURCE_LABELS[t.source] || t.source)}</span>
+        <span class="tag" style="background:rgba(255,255,255,.05);color:var(--sub)">${esc(t.category || '未分类')}</span>
+        <span class="tag ${srcColor(t.source)}">${esc(TOPIC_SOURCE_LABELS[t.source] || t.source)}</span>
         ${t.confirmed ? '<span class="tag green">已确认</span>' : ''}
         ${t.status === 'used' ? '<span class="tag blue">已转创作</span>' : ''}
       </div></div>
@@ -543,7 +608,7 @@ function renderTopicLib() {
     </div>
   </div>`;
   }).join('') || `<div class="empty"><div class="big">❖</div><b>选题库还是空的</b>
-    点右上角「✦ AI 生成选题与成稿」，AI 会照你的档案、素材本与热榜主动筛出适合这个号的选题，并直接把创作方向和逐字稿一次写好。</div>`;
+    点「✦ AI 生成选题与成稿」按档案/素材/热榜筛；或点「⚡ 关键词扒爆款」，免登录抓爆款参考库近一周高互动作品、扒结构写原创成稿。</div>`;
 
   return `<div class="hero-strip">
     <div class="hero-stat"><div class="k">选题库总数</div><div class="v">${num(topics.length)}</div><div class="s">AI 主动筛出 + 母体裂变</div></div>
@@ -552,8 +617,10 @@ function renderTopicLib() {
     <div class="hero-stat"><div class="k">主动没跟</div><div class="v">${num(skipped.length)}</div><div class="s">攒久了就是判断档案</div></div>
   </div>
   ${pending ? `<div class="issue"><b>还有 ${pending} 条选题在排队成稿</b><p>AI 正逐条补写创作方向与逐字稿，点「补齐全部成稿」可继续；不用手动出题。</p></div>` : ''}
-  <div class="card"><div class="card-head"><h2>选题库 · 每条自带完整成稿</h2><span class="tag purple">母体裂变 &gt; 对话与素材 &gt; 热榜</span></div>
+  <div class="card"><div class="card-head"><h2>选题库 · 每条自带完整成稿</h2>
+    <button class="btn sm pink" data-action="keyword-topics">⚡ 关键词扒爆款</button></div>
     <div class="sub-tabs">${filters.map(([k, l]) => `<button class="sub-tab ${state.topicFilter === k ? 'active' : ''}" data-action="topic-filter" data-id="${k}">${l}</button>`).join('')}</div>
+    <div class="sub-tabs" style="margin-top:6px">${catTabs}</div>
     ${rows}
   </div>
   <div class="card"><h3>素材里的一句话 · 选题入口</h3>
@@ -622,7 +689,7 @@ function renderTopics() {
 
 function renderTopActions() {
   const map = {
-    overview: '<button class="btn" data-action="add-content">＋ 导入视频 / 文案</button><button class="btn primary" data-action="fill">回填后台数字</button>',
+    overview: '<button class="btn" data-action="add-content">＋ 导入视频 / 文案</button><button class="btn" data-action="bind-account">＋ 绑定账号</button><button class="btn primary" data-action="fill">回填后台数字</button>',
     analysis: '<button class="btn primary" data-action="fill">回填数据</button>',
     calendar: '<button class="btn primary" data-action="new-project">＋ 新建创作</button>',
     topiclib: '<button class="btn" data-action="mother-topics">✦ 从母体裂变</button><button class="btn" data-action="auto-topics">✦ AI 生成选题与成稿</button><button class="btn primary" data-action="draft-pending">补齐全部成稿</button>',
@@ -642,6 +709,16 @@ function renderTopActions() {
 
 function render() {
   if (!state.data) return;
+  try {
+    renderInner();
+  } catch (e) {
+    // 渲染失败不再静默：把错误弹出来，通常是前端 JS 版本过旧或文件缺失
+    console.error('render failed:', e);
+    toast('页面渲染失败：' + e.message + '（若刚部署，请 Ctrl+Shift+R 强制刷新或清缓存）');
+  }
+}
+
+function renderInner() {
   const [title, sub] = VIEW_TITLES[state.view] || ['', ''];
   $('#page-title').textContent = title;
   $('#page-sub').textContent = sub;
@@ -697,6 +774,67 @@ function openAddModal() {
   };
 }
 
+function openBindAccountModal() {
+  const platformOpts = (state.data.platforms || []).map(p => `<option value="${p.id}">${esc(p.name)}</option>`).join('');
+  openModal(`<div class="panel-head"><h2>绑定账号 · 自动抓作品列表</h2><button class="close-btn" data-close>×</button></div>
+    <div class="import-hint">✓ 免登录直采：贴账号主页链接（douyin.com/user/MS4wLjABAAAA...），系统按你设的抓取条数拉最近作品，最近 1 周自动生成诊断快照；更早的历史作品只存档，点开单条才按需刷新。播放量公开接口拿不到，仍需后台回填。</div>
+    <div class="field"><label>账号名称（可选，留空自动取）</label><input id="ba-nickname" placeholder="比如：我的主账号 / 某领域爆款号"></div>
+    <div class="form-grid" style="margin-top:12px"><div class="field"><label>平台</label><select id="ba-platform"><option value="douyin">抖音（支持自动抓作品列表）</option>${platformOpts.filter(o => !o.includes('value="douyin"')).join('')}</select></div>
+    <div class="field"><label>抓取条数（接口允许 1–60，默认 30）</label><input id="ba-limit" type="number" min="1" max="60" value="30"></div></div>
+    <div class="field" style="margin-top:12px"><label>账号主页链接 / sec_uid</label><input id="ba-url" placeholder="粘贴 douyin.com/user/... 主页链接"></div>
+    <div class="field" style="margin-top:12px"><label>爆款参考关键词（可选，逗号分隔）</label><input id="ba-keywords" placeholder="比如：自媒体,生活,副业">
+      <div style="font-size:11px;color:var(--sub);margin-top:4px">填了关键词的账号会进「爆款参考库」，在选题库点「⚡ 关键词扒爆款」时会优先抓它们近一周的高互动作品</div></div>
+    <div class="form-actions"><button class="btn" data-close>取消</button><button class="btn primary" id="ba-save">绑定并抓取 →</button></div>`);
+  $('#ba-save').onclick = async () => {
+    const el = $('#ba-save'); el.disabled = true; const old = el.textContent; el.textContent = '绑定并抓取中…';
+    const payload = {
+      platform: $('#ba-platform').value || 'douyin',
+      nickname: $('#ba-nickname').value.trim(),
+      url: $('#ba-url').value.trim(),
+      keywords: $('#ba-keywords').value.trim(),
+      fetch_limit: Number($('#ba-limit').value) || 30
+    };
+    try {
+      const r = await api('accounts', { method: 'POST', body: JSON.stringify(payload) });
+      closeModal(); await load();
+      if (r.fetched) toast(`已绑定并抓取 ${r.works} 条作品：新增 ${r.created}、刷新 ${r.refreshed}，其中 ${r.snapshotted} 条（近 1 周）已生成诊断快照`);
+      else toast(r.warning ? '账号已保存，但抓取失败：' + r.warning : '账号已保存');
+    } catch (e) { toast(e.message); }
+    finally { el.disabled = false; el.textContent = old; }
+  };
+}
+
+function openKeywordModal() {
+  const categories = state.data.topicCategories || ['生活', '时政', '科技', '财经', '知识', '美食', '情感', '方法论', '其他'];
+  const libs = (state.data.accounts || []).filter(a => (a.keywords || '').trim());
+  const libHint = libs.length
+    ? `已绑定 ${libs.length} 个爆款参考库：${libs.map(l => esc(l.nickname || l.home_url)).join('、')}。会先匹配关键词、抓它们近一周的高互动作品再扒结构。`
+    : '还没绑定爆款参考库：可先去「账号总览 → 绑定账号」填 1–3 个领域爆款账号并勾选关键词，否则只能用你这次输入的关键词临时抓。';
+  openModal(`<div class="panel-head"><h2>⚡ 关键词扒爆款 · 原创成稿</h2><button class="close-btn" data-close>×</button></div>
+    <div class="import-hint">免登录抓爆款参考库近一周高互动作品 → AI 扒它们的结构（开头钩子 / 节奏 / 落点 / 标题机制）→ 结合你「生活记录 / 我如何做自媒体」的定位与真实素材，写一条既有爆款底子、又是你原创的选题与逐字稿。学结构不抄内容。</div>
+    <div class="field"><label>关键词（搜什么主题）</label><input id="kw-key" placeholder="比如：自媒体 / vlog / 副业 / 生活记录"></div>
+    <div class="field" style="margin-top:12px"><label>归入类目</label><select id="kw-cat">${categories.map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join('')}</select></div>
+    <div class="field" style="margin-top:12px"><label>额外关键词（可选，逗号分隔，扩大样本）</label><input id="kw-extra" placeholder="比如：自媒体,涨粉,运营"></div>
+    <div style="font-size:12px;color:var(--sub);margin-top:12px">${libHint}</div>
+    <div class="form-actions"><button class="btn" data-close>取消</button><button class="btn primary pink" id="kw-save">扒爆款并生成原创成稿 →</button></div>`);
+  $('#kw-save').onclick = async () => {
+    const kw = $('#kw-key').value.trim();
+    if (!kw) return toast('先填一个关键词');
+    const el = $('#kw-save'); el.disabled = true; const old = el.textContent; el.textContent = 'AI 扒爆款 + 写原创成稿中…';
+    try {
+      const r = await api('topics/keyword', { method: 'POST', body: JSON.stringify({
+        keyword: kw,
+        category: $('#kw-cat').value,
+        extraKeywords: $('#kw-extra').value.trim()
+      }) });
+      closeModal(); await load();
+      toast(`已扒 ${r.samples} 条爆款样本（来自 ${r.libraries} 个参考库，命中 ${r.hit} 个），原创成稿就绪`);
+      openTopicDrawer(r.topic.id);
+    } catch (e) { toast(e.message); }
+    finally { el.disabled = false; el.textContent = old; }
+  };
+}
+
 function openContentDrawer(id) {
   const c = (state.data.contents || []).find(x => x.id === id);
   if (!c) return;
@@ -704,7 +842,10 @@ function openContentDrawer(id) {
   const platform = (state.data.platforms || []).find(p => p.id === c.platform);
   const stats = c.public_stats || {};
   const statText = Object.entries(stats).map(([k, v]) => `${k}: ${num(v)}`).join(' · ');
+  const weekAgo = new Date(Date.now() - 7 * 86400000).toISOString();
+  const isStaleWork = Boolean(c.account_id) && !c.latest_snapshot && (c.publish_at || '') < weekAgo && c.video_url;
   const body = `<div class="panel-head"><h2>${esc(c.title)}</h2><button class="close-btn" data-close>×</button></div>
+    ${isStaleWork ? `<div class="stale-hint">这条是更早抓取的历史作品，公开数据可能偏旧。点下方「刷新公开数据」即可按需更新并生成一次诊断快照。</div>` : ''}
     <div style="font-size:12px;color:var(--sub);margin-bottom:12px">${esc(platform?.name || c.platform)} · 发布于 ${fmtTime(c.publish_at)}${c.author ? ' · ' + esc(c.author) : ''}</div>
     ${c.cover_url ? `<img src="${esc(c.cover_url)}" alt="封面" style="width:100%;max-height:240px;object-fit:contain;border-radius:10px;margin-bottom:12px">` : ''}
     ${c.video_url ? `<div style="margin-bottom:12px"><a class="btn sm" href="${esc(c.video_url)}" target="_blank" rel="noopener">↗ 打开原视频</a></div>` : ''}
@@ -1006,6 +1147,27 @@ document.addEventListener('click', async (e) => {
       await load(); openContentDrawer(id);
     } finally { el.disabled = false; el.textContent = old; }
   }
+  else if (action === 'bind-account') openBindAccountModal();
+  else if (action === 'refresh-account') {
+    el.disabled = true; const old = el.textContent; el.textContent = '抓取中…';
+    try {
+      const r = await api(`accounts/${id}/refresh`, { method: 'POST', body: JSON.stringify({}) });
+      await load();
+      toast(`已刷新：抓取 ${r.works} 条，新增 ${r.created}、刷新 ${r.refreshed}，近 1 周 ${r.snapshotted} 条生成快照`);
+    } catch (err) { toast(err.message); await load(); }
+    finally { el.disabled = false; el.textContent = old; }
+  }
+  else if (action === 'del-account') {
+    if (confirm('解绑这个账号？已抓取的作品不会删除，只是不再自动刷新。')) {
+      await api('accounts/' + id, { method: 'DELETE' });
+      await load(); toast('已解绑账号');
+    }
+  }
+  else if (action === 'toggle-account-works') {
+    state.expandAccountWorks = state.expandAccountWorks || {};
+    state.expandAccountWorks[id] = !state.expandAccountWorks[id];
+    render();
+  }
   else if (action === 'save-prevent') {
     const c = state.data.contents.find(x => x.id === id);
     const fix = c?.latest_report?.deep?.fixes?.[Number(el.dataset.index || 0)];
@@ -1129,6 +1291,8 @@ document.addEventListener('click', async (e) => {
     await api('profile/reset', { method: 'POST' }); await load(); toast('已恢复内置判据');
   } else if (action === 'topics-tab') { state.topicsTab = id; render(); }
   else if (action === 'topic-filter') { state.topicFilter = id; render(); }
+  else if (action === 'topic-category') { state.topicCategory = id; render(); }
+  else if (action === 'keyword-topics') openKeywordModal();
   else if (action === 'hot-platform') { state.hotPlatform = id; render(); }
   else if (action === 'add-topic') openAddTopicModal();
   else if (action === 'open-topic') openTopicDrawer(id);
