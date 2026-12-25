@@ -1,5 +1,8 @@
 const $ = (s, root = document) => root.querySelector(s);
 const $$ = (s, root = document) => [...root.querySelectorAll(s)];
+// 界面版本：部署后在侧栏底部显示，用来确认浏览器加载的是不是最新前端（不是旧缓存）
+const APP_VERSION = '20261225e';
+console.log('[workbench] app.js version', APP_VERSION);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const num = (n) => (n === null || n === undefined) ? '—' : Number(n).toLocaleString('zh-CN');
 const fmtTime = (iso) => {
@@ -83,6 +86,17 @@ function closeModal() { $('#modal').classList.add('hidden'); }
 function closeDrawer() { $('#drawer').classList.add('hidden'); state.drawerContentId = null; }
 function openModal(html) { $('#modal-panel').innerHTML = html; $('#modal').classList.remove('hidden'); }
 function openDrawer(html) { $('#drawer-panel').innerHTML = html; $('#drawer').classList.remove('hidden'); }
+// 兜底：任何没被 try/catch 接住的异步/脚本错误都弹出来，不再「点了没反应」
+window.addEventListener('unhandledrejection', (e) => {
+  const msg = e?.reason?.message || String(e?.reason || '');
+  console.error('[unhandledrejection]', e?.reason);
+  toast('出错了：' + msg);
+});
+window.addEventListener('error', (e) => {
+  if (!e?.message) return;
+  console.error('[window error]', e.error || e.message);
+  toast('脚本出错：' + e.message + '（若刚部署，请 Ctrl+Shift+R 强制刷新）');
+});
 let draftLoopRunning = false;
 async function load() {
   state.data = await api('bootstrap');
@@ -778,10 +792,12 @@ function renderInner() {
   $('#page-sub').textContent = sub;
   $$('#side-nav button').forEach(b => b.classList.toggle('active', b.dataset.view === state.view));
   $$('#bottom-nav button').forEach(b => b.classList.toggle('active', b.dataset.view === state.view));
-  const ai = state.data.aiStatus;
+  const ai = state.data.aiStatus || {};
   const pill = $('#ai-pill');
   pill.classList.toggle('ready', Boolean(ai.spark || ai.agnes));
   pill.lastElementChild.textContent = ai.agnes && ai.spark ? 'Agnes + 星火 已就绪' : ai.agnes ? 'Agnes 已就绪' : ai.spark ? '星火已就绪' : '待配置模型密钥';
+  const foot = $('.side-foot');
+  if (foot) foot.innerHTML = '云端同步 · 仅自己可见<br>界面版本 ' + APP_VERSION;
   renderTopActions();
   const root = $('#view-root');
   root.innerHTML = ({
@@ -829,12 +845,19 @@ function openAddModal() {
 }
 
 function openBindAccountModal() {
-  // 注意：这里是「选项数组」，不能先 .join('') 再 .filter（字符串没有 filter，会在打开弹窗时直接报错）
-  const platformOpts = (state.data.platforms || []).map(p => `<option value="${esc(p.id)}">${esc(p.name)}</option>`);
+  // 平台列表兼容数组 / 对象 / 缺失，任何数据形状都不能让「点绑定账号」打不开弹窗
+  const rawPlatforms = state.data?.platforms;
+  const platformList = Array.isArray(rawPlatforms)
+    ? rawPlatforms
+    : (rawPlatforms && typeof rawPlatforms === 'object' ? Object.values(rawPlatforms) : []);
+  const platformOpts = platformList
+    .filter(p => p && p.id && p.id !== 'douyin')
+    .map(p => `<option value="${esc(p.id)}">${esc(p.name || p.id)}</option>`)
+    .join('');
   openModal(`<div class="panel-head"><h2>绑定账号 · 自动抓作品列表</h2><button class="close-btn" data-close>×</button></div>
     <div class="import-hint">✓ 免登录直采：贴账号主页链接（douyin.com/user/MS4wLjABAAAA...），系统按你设的抓取条数拉最近作品，最近 1 周自动生成诊断快照；更早的历史作品只存档，点开单条才按需刷新。播放量公开接口拿不到，仍需后台回填。</div>
     <div class="field"><label>账号名称（可选，留空自动取）</label><input id="ba-nickname" placeholder="比如：我的主账号 / 某领域爆款号"></div>
-    <div class="form-grid" style="margin-top:12px"><div class="field"><label>平台</label><select id="ba-platform"><option value="douyin">抖音（支持自动抓作品列表）</option>${platformOpts.filter(o => !o.includes('value="douyin"')).join('')}</select></div>
+    <div class="form-grid" style="margin-top:12px"><div class="field"><label>平台</label><select id="ba-platform"><option value="douyin">抖音（支持自动抓作品列表）</option>${platformOpts}</select></div>
     <div class="field"><label>抓取条数（接口允许 1–60，默认 30）</label><input id="ba-limit" type="number" min="1" max="60" value="30"></div></div>
     <div class="field" style="margin-top:12px"><label>账号主页链接 / sec_uid</label><input id="ba-url" placeholder="粘贴 douyin.com/user/... 主页链接"></div>
     <div class="field" style="margin-top:12px"><label>爆款参考关键词（可选，逗号分隔）</label><input id="ba-keywords" placeholder="比如：自媒体,生活,副业">
