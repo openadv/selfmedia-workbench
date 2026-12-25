@@ -829,7 +829,8 @@ function openAddModal() {
 }
 
 function openBindAccountModal() {
-  const platformOpts = (state.data.platforms || []).map(p => `<option value="${p.id}">${esc(p.name)}</option>`).join('');
+  // 注意：这里是「选项数组」，不能先 .join('') 再 .filter（字符串没有 filter，会在打开弹窗时直接报错）
+  const platformOpts = (state.data.platforms || []).map(p => `<option value="${esc(p.id)}">${esc(p.name)}</option>`);
   openModal(`<div class="panel-head"><h2>绑定账号 · 自动抓作品列表</h2><button class="close-btn" data-close>×</button></div>
     <div class="import-hint">✓ 免登录直采：贴账号主页链接（douyin.com/user/MS4wLjABAAAA...），系统按你设的抓取条数拉最近作品，最近 1 周自动生成诊断快照；更早的历史作品只存档，点开单条才按需刷新。播放量公开接口拿不到，仍需后台回填。</div>
     <div class="field"><label>账号名称（可选，留空自动取）</label><input id="ba-nickname" placeholder="比如：我的主账号 / 某领域爆款号"></div>
