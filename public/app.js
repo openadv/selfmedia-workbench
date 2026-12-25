@@ -1,7 +1,7 @@
 const $ = (s, root = document) => root.querySelector(s);
 const $$ = (s, root = document) => [...root.querySelectorAll(s)];
 // 界面版本：部署后在侧栏底部显示，用来确认浏览器加载的是不是最新前端（不是旧缓存）
-const APP_VERSION = '20261226b';
+const APP_VERSION = '20261226c';
 console.log('[workbench] app.js version', APP_VERSION);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const num = (n) => (n === null || n === undefined) ? '—' : Number(n).toLocaleString('zh-CN');
@@ -734,9 +734,12 @@ function coverStudioHtml(spec, scope) {
     ? `<div style="font-size:11px;color:var(--muted);margin-bottom:6px">备选封面（点一下套用）</div>
        <div class="suggest-row">${spec.options.map((o, i) => `<button class="suggest" data-action="apply-cover-opt" data-scope="${scope}" data-id="${i}">方案 ${i + 1}</button>`).join('')}</div>`
     : '';
+  const aiOn = state.data?.aiStatus?.agnes;
   const bgRow = spec.bgImage
     ? `<div style="font-size:11px;color:var(--muted);margin-top:6px">底图由 Agnes 图像模型生成（当前免费），中文标题仍在这里叠加，改字不用重跑 AI。<button class="linkbtn" data-action="clear-cover-bg" data-scope="${scope}">清除底图</button></div>`
-    : `<div style="font-size:11px;color:var(--muted);margin-top:6px">目前是纯色模板底图，画面区是人物剪影占位。点「AI 生成底图」按当前版式（${esc(curTpl.label || '当前模板')}）出真实场景底图，文字照常叠上。</div>`;
+    : aiOn
+      ? `<div style="font-size:11px;color:var(--sub);margin-top:6px">当前按文案自动出了场景设计底图（眉标 / 场景插画 / 数字印章）。点「换一张」再生成真人 / 生活实拍底图，中文标题照常叠上。</div>`
+      : `<div style="font-size:11px;color:var(--sub);margin-top:6px">当前是纯 Canvas 按文案生成的场景设计图（日落 / 桌面 / 数据 / 镜头 / 夜色 / 校园，自动配色与数字印章）。想要「真人 / 生活实拍」底图，配一下 <b>AGNES_API_KEY</b> 后点「AI 生成底图」即可（免费额度）。</div>`;
   return `<div class="cover-studio">
     <div class="cover-left"><div class="cover-preview-wrap"><canvas id="cover-canvas-${scope}" class="cover-canvas"></canvas></div>
       <div style="display:flex;gap:8px;margin-top:10px"><button class="btn pink sm" style="flex:1" data-action="ai-cover-bg" data-scope="${scope}">${spec.bgImage ? '✦ 换一张底图' : '✦ AI 生成底图'}</button><button class="btn primary sm" style="flex:1" data-action="download-cover" data-scope="${scope}">下载 PNG</button></div>${bgRow}</div>
@@ -766,6 +769,30 @@ function getCoverSpec(scope) {
     title: $(prefix + '-title')?.value ?? base.title,
     subtitle: $(prefix + '-subtitle')?.value ?? base.subtitle
   };
+}
+
+// 打开封面阶段时：配了 Agnes、有标题、且这张还没出过底图 → 自动按当前版式生一张底图
+// 每条封面只自动试一次（用 _bgTried 记），失败/没配密钥都不打断，仍可手动点「AI 生成底图」
+async function autoCoverBg(scope, target, tid) {
+  try {
+    if (!state.data?.aiStatus?.agnes) return;
+    if (!target || target.bgImage || target._bgTried) return;
+    const spec = getCoverSpec(scope);
+    if (!String(spec.title || '').trim()) return;
+    target._bgTried = true;
+    Object.assign(target, { title: spec.title, subtitle: spec.subtitle });
+    const r = await api('cover/generate', { method: 'POST', body: JSON.stringify({
+      title: spec.title, subtitle: spec.subtitle, angle: (scope === 'pipeline' ? currentProject()?.angle : ''), ratio: spec.ratio, template: spec.template
+    }) });
+    if (r?.image) {
+      target.bgImage = r.image;
+      await window.CoverStudio.preloadBackground(r.image);
+      drawCover(scope, target);
+      toast('已按文案自动出一张底图（免费），点「换一张」可再换');
+    }
+  } catch (e) {
+    console.warn('auto cover bg failed:', e?.message || e);
+  }
 }
 
 const PIPE_STAGES = [['gather', '装配素材'], ['research', '对标研究'], ['angle', '定方向'], ['script', '写逐字稿'], ['critique', '门槛审稿'], ['revise', '打回重写'], ['package', '发布包'], ['done', '待验收']];
@@ -1055,7 +1082,7 @@ function renderInner() {
     pipeline: renderPipeline, archive: renderArchive, settings: renderSettings,
     today: renderToday, topics: renderTopics, materials: renderMaterials, mine: renderMine
   }[state.view] || renderOverview)();
-  if (state.view === 'pipeline' && state.pipelineStage === 'cover') drawCover();
+  if (state.view === 'pipeline' && state.pipelineStage === 'cover') { drawCover(); autoCoverBg('pipeline', state.cover); }
 }
 
 function openAddModal() {
@@ -1226,6 +1253,39 @@ function openContentDetail(id) {
   closeDrawer();
   render();
   try { window.scrollTo(0, 0); } catch {}
+  autoTranscribeIfNeeded(id);
+}
+
+// 开了语音转写、且这条还没有逐字稿：打开页面就自动转一次（每条只自动试一次，失败不打扰，按钮仍可手点）
+async function autoTranscribeIfNeeded(id) {
+  try {
+    if (!state.data?.aiStatus?.asr) return;
+    const c = (state.data.contents || []).find(x => x.id === id);
+    if (!c || c.transcript) return;
+    if (!c.video_play_url && !c.video_url) return;
+    state.autoTranscribeTried = state.autoTranscribeTried || {};
+    state.autoTranscribing = state.autoTranscribing || {};
+    if (state.autoTranscribeTried[id] || state.autoTranscribing[id]) return;
+    state.autoTranscribeTried[id] = true;
+    state.autoTranscribing[id] = true;
+    toast('正在自动转写口播（约十几秒）…');
+    const r = await api(`contents/${id}/transcribe`, { method: 'POST', body: JSON.stringify({}) });
+    delete state.autoTranscribing[id];
+    if (r?.transcript) {
+      await load();
+      if (state.view === 'content' && state.contentId === id) render();
+      toast('逐字稿已自动生成，正在用逐字稿重跑拆解与深度复盘…');
+      const c2 = (state.data.contents || []).find(x => x.id === id);
+      if (c2 && !c2.teardown) {
+        try { await api(`contents/${id}/teardown`, { method: 'POST', body: JSON.stringify({}) }); await load(); } catch {}
+      }
+      if (c2?.latest_report) await runDeepDiagnose(id, true);
+      if (state.view === 'content' && state.contentId === id) render();
+    }
+  } catch (e) {
+    if (state.autoTranscribing) delete state.autoTranscribing[id];
+    console.warn('auto transcribe failed:', e?.message || e);
+  }
 }
 // 兼容旧调用点：点内容统一进入「视频复盘页」
 function openContentDrawer(id) { openContentDetail(id); }
@@ -1247,11 +1307,16 @@ function renderContentPage() {
   const acct = (state.data.accounts || []).find(a => a.id === c.account_id);
   const backTo = acct?.kind === 'benchmark' ? 'benchmarks' : 'overview';
   const backLabel = acct?.kind === 'benchmark' ? '对标账号' : '账号总览';
-  const videoBlock = c.video_play_url
-    ? `<video class="content-video" controls playsinline preload="metadata" poster="${esc(c.cover_url || '')}" src="${esc(c.video_play_url)}"></video>
-       <div class="video-hint">没加载出来说明抖音 CDN 限制了外链，点下面「↗ 打开原视频」。</div>`
+  const hasVideo = Boolean(c.video_play_url || c.video_url);
+  const videoBlock = hasVideo
+    ? `<video class="content-video" controls playsinline preload="metadata" ${c.cover_url ? `poster="/api/media?u=${encodeURIComponent(c.cover_url)}"` : ''} src="/api/media?cid=${encodeURIComponent(c.id)}"></video>
+       <div class="video-hint">播放走工作台同源代理：由服务端带 Referer 取流，直链过期会自动重新解析一次；还是放不出来就点「↗ 打开原视频」。</div>
+       <div class="content-actions">
+         <a class="btn sm" href="/api/media?cid=${encodeURIComponent(c.id)}&dl=1">⬇ 下载视频</a>
+         ${c.cover_url ? `<a class="btn sm" href="/api/media?u=${encodeURIComponent(c.cover_url)}&dl=1">⬇ 下载封面</a>` : ''}
+       </div>`
     : (c.cover_url
-      ? `<img class="content-cover" src="${esc(c.cover_url)}" alt="封面">`
+      ? `<img class="content-cover" src="/api/media?u=${encodeURIComponent(c.cover_url)}" alt="封面"><div class="video-hint">只有封面、没有视频直链：这通常是粘贴 JSON 导入的旧记录，重新粘贴作品链接导入一次就会带直链。</div>`
       : `<div class="video-empty"><b>这条没有视频直链</b><div>抖音只对「粘贴链接导入 / 解析过」的作品下发直链。贴一次作品链接重新导入，或直接点「↗ 打开原视频」。</div></div>`);
   const left = `<div class="content-col">
     <div class="card">
@@ -1274,9 +1339,10 @@ function renderContentPage() {
       <textarea id="content-transcript" rows="12" placeholder="把视频里真正说的话贴进来；或点下面的「语音转写」自动出稿">${esc(c.transcript || '')}</textarea>
       <div class="form-actions" style="flex-wrap:wrap">
         <button class="btn sm primary" data-action="save-transcript" data-id="${c.id}">保存逐字稿并深度复盘</button>
-        <button class="btn sm" data-action="transcribe" data-id="${c.id}" ${asrReady ? '' : 'title="需在 Cloudflare 变量里配置 ASR_API_KEY"'}>${asrReady ? '🎙 语音转写口播' : '🎙 语音转写（未配置 ASR_API_KEY）'}</button>
+        <button class="btn sm" data-action="transcribe" data-id="${c.id}" ${asrReady ? '' : 'title="需开启语音转写（Cloudflare AI 绑定，或配 ASR_API_KEY）"'}>${asrReady ? '🎙 语音转写口播' : '🎙 语音转写（未开启）'}</button>
+        ${(c.caption || c.transcript) ? `<button class="btn sm" data-action="copy-content-text" data-id="${c.id}">⧉ 复制逐字稿与文案</button>` : ''}
       </div>
-      ${asrReady ? '' : '<div class="field-note">要自动转写：在 Cloudflare 变量里加 ASR_API_KEY（OpenAI 兼容转写服务，如 Groq 免费 Whisper / 硅基流动 SenseVoice），可选 ASR_API_BASE、ASR_MODEL。不配也不影响粘贴。</div>'}
+      ${asrReady ? '<div class="field-note">已开启语音转写：打开没有逐字稿的作品时会自动转一次；也可以点上面的按钮手动重转。</div>' : '<div class="field-note">开启语音转写二选一（都有免费额度）：① Cloudflare 控制台 → 这个 Pages 项目 → 设置 → 绑定 → 添加「Workers AI」，变量名填 <b>AI</b>，不用任何 key；② 环境变量里加 <b>ASR_API_KEY</b>（Groq 免费 Whisper key，OpenAI 兼容），可选 ASR_API_BASE、ASR_MODEL。不配也不影响手动粘贴逐字稿。</div>'}
       ${c.caption ? `<div class="report-section"><h5>平台文案（自动抓取）</h5><div class="caption-text">${nl2br(c.caption)}</div></div>` : ''}
     </div>
     <div class="card">
@@ -1502,7 +1568,7 @@ function openTopicDrawer(id, resetCover = false) {
       <button class="btn" data-action="redraft-topic" data-id="${id}">整条重新生成</button>
       <button class="btn" data-close>关闭</button>
     </div>`);
-  if (ready) drawCover('topic', state.topicCover);
+  if (ready) { drawCover('topic', state.topicCover); autoCoverBg('topic', state.topicCover, id); }
 }
 
 async function finishDrafts(silent = false) {
@@ -1676,9 +1742,20 @@ document.addEventListener('click', async (e) => {
     el.disabled = true; const old = el.textContent; el.textContent = '转写中…（要十几秒）';
     try {
       const r = await api(`contents/${id}/transcribe`, { method: 'POST', body: JSON.stringify({}) });
-      await load(); openContentDrawer(id); toast(r.transcript ? '语音转写完成，已填入逐字稿' : '转写完成但没有内容');
-    } catch (err) { toast(err.message); }
-    finally { el.disabled = false; el.textContent = old; }
+      await load();
+      toast(`语音转写完成（${r.provider === 'workers-ai' ? 'Workers AI' : (r.model || 'ASR')}），已填入逐字稿`);
+      if (state.view === 'content' && state.contentId === id) render();
+      const c = (state.data.contents || []).find(x => x.id === id);
+      if (c && !c.teardown) { try { await api(`contents/${id}/teardown`, { method: 'POST', body: JSON.stringify({}) }); await load(); } catch {} }
+      if (c?.latest_report) { await runDeepDiagnose(id, true); }
+      if (state.view === 'content' && state.contentId === id) render();
+    } catch (err) { toast(err.message); el.disabled = false; el.textContent = old; }
+  }
+  else if (action === 'copy-content-text') {
+    const c = (state.data.contents || []).find(x => x.id === id);
+    const text = [c?.transcript ? `【逐字稿】\n${c.transcript}` : '', c?.caption ? `【平台文案】\n${c.caption}` : ''].filter(Boolean).join('\n\n');
+    try { await navigator.clipboard.writeText(text); toast('已复制到剪贴板'); }
+    catch { toast('复制失败：浏览器不允许读剪贴板，请手动选中复制'); }
   }
   else if (action === 'del-account') {
     if (confirm('解绑这个账号？已抓取的作品不会删除，只是不再自动刷新。')) {
