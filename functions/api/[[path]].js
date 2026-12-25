@@ -1,10 +1,11 @@
 import { diagnose, getWindow, DEFAULT_CONFIG } from '../../lib/diagnose.js';
 import { callAI, modelStatus, DEFAULT_PROFILE, BUILTIN_CRITERIA } from '../../lib/ai.js';
-import { fetchHotlists, CACHE_TTL_MS, parseVerdicts } from '../../lib/hotlist.js';
+import { fetchHotlists, CACHE_TTL_MS, parseVerdicts, resolveIsasToken, envDiagnostics } from '../../lib/hotlist.js';
 import { generateTopicDraft, generateRevision, parseTopicList, parseKeywordDraft, firstCover, patchSentence } from '../../lib/draft.js';
 import { generateDeepDiagnose } from '../../lib/deep-diagnose.js';
 import { parseVideoLink, extractVideoUrl, detectPlatformFromUrl } from '../../lib/ingest.js';
 import { fetchPublicData, fetchAccountWorks } from '../../lib/fetch-public.js';
+import { generateCoverImage, buildCoverPrompt, DEFAULT_IMAGE_MODEL } from '../../lib/image.js';
 
 const json = (data, status = 200) => new Response(JSON.stringify(data), {
   status,
@@ -469,7 +470,7 @@ async function getHotlistState(db, env) {
   try { cache = cacheRow ? JSON.parse(cacheRow.value) : null; } catch {}
   const fetchedAt = cache?.fetchedAt || null;
   return {
-    configured: Boolean(env.ISAS_TOKEN),
+    configured: Boolean(resolveIsasToken(env).token),
     fetchedAt,
     stale: !fetchedAt || (Date.now() - Date.parse(fetchedAt)) > CACHE_TTL_MS,
     sources: cache?.sources || [],
@@ -620,7 +621,7 @@ export async function onRequest({ request, env }) {
         topicChats,
         hotlist,
         profile,
-        aiStatus: { ...modelStatus(env), isas: Boolean(env.ISAS_TOKEN), parser: Boolean(env.PARSE_API_BASE) }
+        aiStatus: { ...modelStatus(env), isas: Boolean(resolveIsasToken(env).token), parser: Boolean(env.PARSE_API_BASE), imageModel: env.AGNES_IMAGE_MODEL || DEFAULT_IMAGE_MODEL, env: envDiagnostics(env) }
       });
     }
 
@@ -1026,6 +1027,22 @@ export async function onRequest({ request, env }) {
       return fail('没有可保存的设置');
     }
 
+    // POST /api/cover/generate —— Agnes 免费图像模型出封面底图，中文标题仍由前端 Canvas 叠加
+    if (parts.length === 2 && parts[0] === 'cover' && parts[1] === 'generate' && request.method === 'POST') {
+      const body = await readBody(request);
+      const prompt = buildCoverPrompt({
+        title: body.title, subtitle: body.subtitle, angle: body.angle, ratio: body.ratio
+      });
+      const result = await generateCoverImage({ env, prompt, ratio: body.ratio || '3:4', size: body.size || '1K' });
+      return json(result);
+    }
+
+    // GET /api/env-check —— 后端实际可见的环境变量体检（只返回变量名，绝不返回值）
+    // 用于定位「CF 里明明配了却读不到」：加错了 Production/Preview 环境、名字写错、或改完没重新部署
+    if (parts.length === 1 && parts[0] === 'env-check' && request.method === 'GET') {
+      return json(envDiagnostics(env));
+    }
+
     // 热榜观察区：GET /api/hotlist?refresh=1
     if (parts.length === 1 && parts[0] === 'hotlist' && request.method === 'GET') {
       let state = await getHotlistState(db, env);
@@ -1037,7 +1054,11 @@ export async function onRequest({ request, env }) {
     if (parts.length === 2 && parts[0] === 'hotlist' && parts[1] === 'screen' && request.method === 'POST') {
       const body = await readBody(request);
       let state = await getHotlistState(db, env);
-      if (!state.configured) return fail('尚未配置 ISAS_TOKEN，请在 Cloudflare「变量和密钥」添加后重新部署');
+      if (!state.configured) {
+        const d = envDiagnostics(env);
+        const seen = d.keys.length ? d.keys.join(', ') : '（空：后端没收到任何环境变量）';
+        return fail(`后端没读到 ISAS_TOKEN。当前部署实际可见的变量名：${seen}。常见原因：加在 Preview 而非 Production 环境、名称不完全一致、或加密变量改完没重新部署。请在 Cloudflare「变量和密钥」的 Production 环境添加 ISAS_TOKEN 后重新部署一次；也可在设置页看「环境变量体检」。`);
+      }
       if (state.stale || body.refresh) state = await refreshHotlist(db, env);
       const batchAt = state.fetchedAt || '';
       const allRows = (await db.prepare('SELECT * FROM hotlist_items WHERE batch_at = ? ORDER BY platform, rank').bind(batchAt).all()).results || [];

@@ -33,7 +33,7 @@ const state = {
   pipelineProjectId: null,
   pipelineStage: 'topic',
   expandAccountWorks: {},
-  cover: { title: '', subtitle: '', template: 'bold', ratio: '3:4', options: [] },
+  cover: { title: '', subtitle: '', template: 'bold', ratio: '3:4', options: [], bgImage: '' },
   topicCover: null,
   reviseLevel: 'angle',
   reviseLevelManual: false,
@@ -372,7 +372,11 @@ function renderSettings() {
       <div class="note-item" style="margin:0"><div><div class="txt">解析服务兜底（可选）</div><div class="meta">小红书 / 视频号等 · ${ai.parser ? '已配置 PARSE_API_BASE' : '未配置，抖音B站仍走内置直采'}</div></div><span class="tag ${ai.parser ? 'green' : 'amber'}">${ai.parser ? '在线' : '可选'}</span></div>
     </div>
     <div class="notes" style="margin-top:10px">内置直采：贴抖音 / B 站链接免登录取标题、文案、标签与点赞/收藏/评论/分享；小红书等其它平台可配 PARSE_API_BASE 兜底（自建 Douyin_TikTok_Download_API 或合规按次 API，环境变量 PARSE_API_BASE / PARSE_API_TOKEN / PARSE_API_MODE）。注意：抖音详情接口不返回播放量，后台独有指标（播放量、2s 跳出率、5s 完播率、完播率、平均播放时长、经济播放占比、吸粉量）仍需从创作者后台回填。</div>
-    <p style="font-size:12px;color:var(--sub);margin:14px 0 0">在 Cloudflare 项目「变量和密钥」里点「添加密钥」：名称填 <b>AGNES_API_KEY</b> / <b>SPARK_API_KEY</b> / <b>ISAS_TOKEN</b>，值为各自密钥，保存后重新部署一次。热榜 Token 只存服务端环境变量，不进前端与聊天。可选自定义 <b>AGNES_BASE_URL</b>、<b>AGNES_MODEL</b>、<b>SPARK_BASE_URL</b>、<b>SPARK_MODEL</b>。模型只配一家也能跑，会自动回退。</p></div>
+    <p style="font-size:12px;color:var(--sub);margin:14px 0 0">在 Cloudflare 项目「变量和密钥」里点「添加密钥」：名称填 <b>AGNES_API_KEY</b> / <b>SPARK_API_KEY</b> / <b>ISAS_TOKEN</b>，值为各自密钥，保存后<b>重新部署一次</b>。热榜 Token 只存服务端环境变量，不进前端与聊天。可选自定义 <b>AGNES_BASE_URL</b>、<b>AGNES_MODEL</b>、<b>SPARK_BASE_URL</b>、<b>SPARK_MODEL</b>。模型只配一家也能跑，会自动回退。</p>
+    <div class="notes" style="margin-top:10px"><b>环境变量体检（后端实际可见，只列变量名、不列值）</b><br>
+      可见变量：${(ai.env?.keys || []).length ? (ai.env.keys || []).map(k => esc(k)).join(' · ') : '（空，后端没收到任何变量）'}<br>
+      热榜 Token：${ai.isas ? `已读到（${esc(ai.env?.isasKey || 'ISAS_TOKEN')}）` : '<b style="color:var(--amber)">未读到</b> —— 控制台里明明加了却读不到，多半是加在 Preview 而非 Production 环境、名称不完全一致，或加密变量改完没重新部署。也可直接开 /api/env-check 看原始体检。'}<br>
+      图像模型：复用 <b>AGNES_API_KEY</b>，无需另配，当前 <b>${esc(ai.imageModel || 'agnes-image-2.5-flash')}</b>（Agnes 天使用户体验价 ¥0，可用 AGNES_IMAGE_MODEL 切换）。</div></div>
   <div class="card"><h3>诊断口径（攒够 5–10 条真实数据后再校准）</h3>
     <div class="form-grid"><div class="field"><label>启用基线所需同窗口样本数</label><input type="number" min="1" id="cfg-min" value="${cfg.minBaselineSamples}"></div>
     <div class="field"><label>入母体完播率倍率</label><input type="number" min="1" step="0.1" id="cfg-mother" value="${cfg.motherCompletionMultiplier}"></div>
@@ -399,7 +403,7 @@ function currentProject() {
 
 function renderCoverStudio(p) {
   const spec = coverFromData(p);
-  if (state.cover._pid !== p.id || !state.cover.title) state.cover = { ...spec, _pid: p.id };
+  if (state.cover._pid !== p.id || !state.cover.title) state.cover = { ...spec, bgImage: state.cover._pid === p.id ? (state.cover.bgImage || '') : '', _pid: p.id };
   return coverStudioHtml(state.cover, 'pipeline');
 }
 
@@ -533,9 +537,12 @@ function coverStudioHtml(spec, scope) {
     ? `<div style="font-size:11px;color:var(--muted);margin-bottom:6px">备选封面（点一下套用）</div>
        <div class="suggest-row">${spec.options.map((o, i) => `<button class="suggest" data-action="apply-cover-opt" data-scope="${scope}" data-id="${i}">方案 ${i + 1}</button>`).join('')}</div>`
     : '';
+  const bgRow = spec.bgImage
+    ? `<div style="font-size:11px;color:var(--muted);margin-top:6px">底图由 Agnes 图像模型生成（当前免费），中文标题仍在这里叠加，改字不用重跑 AI。<button class="linkbtn" data-action="clear-cover-bg" data-scope="${scope}">清除底图</button></div>`
+    : `<div style="font-size:11px;color:var(--muted);margin-top:6px">目前是纯色模板底图。点「AI 生成底图」用 agnes-image-2.5-flash 出一张真实场景底图，文字照常叠上。</div>`;
   return `<div class="cover-studio">
     <div><div class="cover-preview-wrap"><canvas id="cover-canvas-${scope}"></canvas></div>
-      <div style="display:flex;gap:8px;margin-top:10px"><button class="btn primary sm" style="flex:1" data-action="download-cover" data-scope="${scope}">下载 PNG</button></div></div>
+      <div style="display:flex;gap:8px;margin-top:10px"><button class="btn pink sm" style="flex:1" data-action="ai-cover-bg" data-scope="${scope}">${spec.bgImage ? '✦ 换一张底图' : '✦ AI 生成底图'}</button><button class="btn primary sm" style="flex:1" data-action="download-cover" data-scope="${scope}">下载 PNG</button></div>${bgRow}</div>
     <div>${opts}
       <div class="field"><label>封面主标题（点字直接改，不重跑 AI）</label><textarea id="cover-title-${scope}" rows="2">${esc(spec.title)}</textarea></div>
       <div class="field" style="margin-top:10px"><label>副标题（可选）</label><input id="cover-subtitle-${scope}" value="${esc(spec.subtitle)}"></div>
@@ -645,7 +652,9 @@ function renderHotlist() {
         <button class="btn sm" data-action="refresh-hotlist">刷新热榜</button>
         <button class="btn sm primary" data-action="screen-hotlist">AI 筛选选题</button>
       </div>`
-    : `<div class="issue"><b>还差一步：配置热榜 Token</b><p>在 Cloudflare「变量和密钥」添加密钥 <b>ISAS_TOKEN</b>（起零数据 api.istero.com 的 Bearer Token），保存后重新部署，点「刷新热榜」即可。</p></div>`;
+    : `<div class="issue"><b>后端没读到 ISAS_TOKEN</b>
+        <p>当前部署实际可见的变量名：<b>${(state.data.aiStatus?.env?.keys || []).length ? (state.data.aiStatus.env.keys || []).map(k => esc(k)).join(' · ') : '（空）'}</b>。<br>
+        控制台里明明加了却读不到，依次检查：① 加在 <b>Production</b> 环境（不是 Preview）；② 名称严格是 <b>ISAS_TOKEN</b>；③ 加密变量改完必须<b>重新部署一次</b>才会注入到 Functions。改完回来点「刷新热榜」。也可开 /api/env-check 看原始体检。</p></div>`;
   const cards = shown.map(i => {
     const v = i.verdict || 'unscreened';
     const cls = v === 'fit' || v === 'pooled' ? 'green' : v === 'skipped' ? 'amber' : '';
@@ -992,7 +1001,7 @@ function openTopicDrawer(id, resetCover = false) {
   const chars = String(t.script || '').replace(/\s+/g, '').length;
   const cover = coverFromData(t);
   if (resetCover || !state.topicCover || state.topicCover._tid !== id) {
-    state.topicCover = { ...cover, _tid: id };
+    state.topicCover = { ...cover, bgImage: state.topicCover?._tid === id ? (state.topicCover.bgImage || '') : '', _tid: id };
   }
   const chats = (state.data.topicChats?.[id] || []).slice(-6);
   const prefs = state.data.preferences || [];
@@ -1238,6 +1247,33 @@ document.addEventListener('click', async (e) => {
       await api('projects/' + p.id, { method: 'PATCH', body: JSON.stringify({ [s.field]: s.key === 'cover' ? [v.content] : v.content }) });
       closeModal(); await load(); toast('已恢复该版本');
     });
+  } else if (action === 'ai-cover-bg') {
+    const scope = el.dataset.scope || 'pipeline';
+    const target = scope === 'pipeline' ? state.cover : state.topicCover;
+    if (!target) return;
+    const spec = getCoverSpec(scope);
+    Object.assign(target, spec);
+    const old = el.textContent; el.disabled = true; el.textContent = '生成底图中…（约 10–40 秒）';
+    try {
+      const r = await api('cover/generate', { method: 'POST', body: JSON.stringify({
+        title: spec.title, subtitle: spec.subtitle, ratio: spec.ratio
+      }) });
+      await window.CoverStudio.preloadBackground(r.image);
+      target.bgImage = r.image;
+      toast('底图已生成：' + (r.model || 'Agnes 图像模型') + '（免费），中文标题照常叠在上面');
+      if (scope === 'pipeline') { render(); drawCover('pipeline', state.cover); }
+      else { openTopicDrawer(target._tid); drawCover('topic', state.topicCover); }
+    } catch (err) { toast('封面底图生成失败：' + (err?.message || String(err))); }
+    finally { el.disabled = false; el.textContent = old; }
+  } else if (action === 'clear-cover-bg') {
+    const scope = el.dataset.scope || 'pipeline';
+    const target = scope === 'pipeline' ? state.cover : state.topicCover;
+    if (!target) return;
+    Object.assign(target, getCoverSpec(scope));
+    target.bgImage = '';
+    if (scope === 'pipeline') { render(); drawCover('pipeline', state.cover); }
+    else { openTopicDrawer(target._tid); drawCover('topic', state.topicCover); }
+    toast('已清除底图，回到纯色模板');
   } else if (action === 'cover-tpl' || action === 'cover-size') {
     const scope = el.dataset.scope || 'pipeline';
     const target = scope === 'pipeline' ? state.cover : state.topicCover;
