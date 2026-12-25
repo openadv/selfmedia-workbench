@@ -649,10 +649,91 @@ function parseArray(text) {
   } catch { return []; }
 }
 
+// ---------- 媒体代理：视频/封面/音频 同源转发 ----------
+// 浏览器直接播抖音 CDN 直链会被 Referer 校验拦掉，而且直链本身有有效期；
+// 这里由 Worker 带上 Referer 取流并按 Range 转发，直链失效时用作品地址重新解析一次。
+const MEDIA_HOST_ALLOW = ['.douyinvod.com', '.douyinpic.com', '.douyin.com', '.amemv.com', '.byteimg.com', '.bytedance.com', '.pstatp.com', '.ibytedtos.com', '.bytecdn.cn', '.ixigua.com', '.snssdk.com'];
+const MEDIA_UA = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1';
+
+function isAllowedMediaUrl(u) {
+  try {
+    const h = new URL(u).hostname.toLowerCase();
+    return MEDIA_HOST_ALLOW.some(s => h === s.slice(1) || h.endsWith(s));
+  } catch { return false; }
+}
+
+async function refreshPlayUrl(db, content, env) {
+  if (!content?.video_url || content.platform !== 'douyin') return '';
+  try {
+    const r = await fetchPublicData({ url: content.video_url, platform: content.platform, env });
+    const p = r?.parsed;
+    if (!r?.ok || !p?.video_play_url) return '';
+    const sets = ['video_play_url = ?', 'updated_at = ?'];
+    const vals = [p.video_play_url, now()];
+    if (p.duration) { sets.push('duration = ?'); vals.push(p.duration); }
+    if (p.cover_url && !content.cover_url) { sets.push('cover_url = ?'); vals.push(p.cover_url); }
+    vals.push(content.id);
+    await db.prepare(`UPDATE contents SET ${sets.join(', ')} WHERE id = ?`).bind(...vals).run();
+    return p.video_play_url;
+  } catch { return ''; }
+}
+
+async function handleMediaRequest({ request, env, url, db }) {
+  const cid = url.searchParams.get('cid') || '';
+  const rawU = url.searchParams.get('u') || '';
+  const dl = url.searchParams.get('dl') === '1';
+  let content = null;
+  let target = '';
+  if (cid) {
+    content = await db.prepare('SELECT * FROM contents WHERE id = ?').bind(cid).first();
+    if (!content) return new Response('内容不存在', { status: 404 });
+    target = content.video_play_url || '';
+  } else if (rawU) {
+    target = rawU;
+  } else return new Response('缺少 cid 或 u', { status: 400 });
+  if (target && !isAllowedMediaUrl(target)) target = '';
+
+  const load = async (t) => {
+    const headers = { 'User-Agent': MEDIA_UA, Referer: 'https://www.douyin.com/', Accept: '*/*' };
+    const range = request.headers.get('Range');
+    if (range) headers.Range = range;
+    try { return await fetch(t, { headers, redirect: 'follow' }); } catch { return null; }
+  };
+
+  let res = target ? await load(target) : null;
+  if (cid && content && (!res || res.status >= 400)) {
+    const fresh = await refreshPlayUrl(db, content, env);
+    if (fresh && fresh !== target) res = await load(fresh);
+  }
+  if (!res) return new Response('取不到媒体流（这条没有可用直链）', { status: 502, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
+  if (res.status >= 400) return new Response(`媒体源返回 HTTP ${res.status}：直链可能已过期或被拦，回作品页点「刷新公开数据」重试`, { status: 502, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
+
+  const h = new Headers();
+  for (const k of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'etag', 'last-modified']) {
+    const v = res.headers.get(k); if (v) h.set(k, v);
+  }
+  h.set('Cache-Control', 'private, max-age=600');
+  if (dl) {
+    const ct = h.get('content-type') || '';
+    const ext = /mp4/i.test(ct) ? 'mp4' : /png/i.test(ct) ? 'png' : /webp/i.test(ct) ? 'webp' : /jpe?g/i.test(ct) ? 'jpg' : 'bin';
+    const base = String(content?.title || 'media').replace(/[\\/:*?"<>|\s#]+/g, '_').slice(0, 40) || 'media';
+    h.set('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(base + '.' + ext)}`);
+  }
+  return new Response(res.body, { status: res.status, headers: h });
+}
+
 export async function onRequest({ request, env }) {
   const url = new URL(request.url);
   const path = url.pathname.replace(/^\/api\/?/, '').replace(/\/$/, '');
   const parts = path ? path.split('/') : [];
+
+  const db = env.DB;
+  // /api/media 是给 <video>/<img>/下载链接直接用的同源代理：标签带不了自定义请求头，所以放在口令校验之前
+  if (request.method === 'GET' && parts[0] === 'media') {
+    if (!db) return fail('D1 数据库未绑定，请检查 Cloudflare Pages 的 D1 绑定', 500);
+    try { return await handleMediaRequest({ request, env, url, db }); }
+    catch (e) { return fail(`取媒体失败：${String(e?.message || e).slice(0, 100)}`, 502); }
+  }
 
   const accessCode = typeof env.ACCESS_CODE === 'string' ? env.ACCESS_CODE.trim() : '';
   const givenCode = String(request.headers.get('X-Access-Code') || '').trim();
@@ -660,7 +741,6 @@ export async function onRequest({ request, env }) {
     return fail('访问口令不正确', 401);
   }
 
-  const db = env.DB;
   if (!db) return fail('D1 数据库未绑定，请检查 Cloudflare Pages 的 D1 绑定', 500);
 
   try {
@@ -766,7 +846,7 @@ export async function onRequest({ request, env }) {
         topicChats,
         hotlist,
         profile,
-        aiStatus: { ...modelStatus(env), isas: Boolean(resolveIsasToken(hotEnv).token), isasFromDb: Boolean(!resolveIsasToken(env).token && resolveIsasToken(hotEnv).token), parser: Boolean(env.PARSE_API_BASE), imageModel: env.AGNES_IMAGE_MODEL || DEFAULT_IMAGE_MODEL, asr: Boolean(env.ASR_API_KEY), dataApi: Boolean(env.DOUYIN_API_BASE && env.DOUYIN_API_KEY), env: envDiagnostics(env) }
+        aiStatus: { ...modelStatus(env), isas: Boolean(resolveIsasToken(hotEnv).token), isasFromDb: Boolean(!resolveIsasToken(env).token && resolveIsasToken(hotEnv).token), parser: Boolean(env.PARSE_API_BASE), imageModel: env.AGNES_IMAGE_MODEL || DEFAULT_IMAGE_MODEL, asr: Boolean(String(env.ASR_API_KEY || '').trim() || (env.AI && typeof env.AI.run === 'function')), dataApi: Boolean(env.DOUYIN_API_BASE && env.DOUYIN_API_KEY), env: envDiagnostics(env) }
       });
     }
 
@@ -1098,10 +1178,17 @@ export async function onRequest({ request, env }) {
       const id = parts[1];
       const content = await db.prepare('SELECT * FROM contents WHERE id = ?').bind(id).first();
       if (!content) return fail('内容不存在', 404);
-      const r = await transcribeVideoUrl({ env, videoUrl: content.video_play_url || '' });
+      let playUrl = content.video_play_url || '';
+      if (!playUrl) playUrl = await refreshPlayUrl(db, content, env);
+      let r = await transcribeVideoUrl({ env, videoUrl: playUrl });
+      // 直链过期导致取流失败时，续一次直链再试
+      if (!r.ok && r.code === 'FETCH_VIDEO_FAILED' && content.video_url) {
+        const fresh = await refreshPlayUrl(db, content, env);
+        if (fresh && fresh !== playUrl) r = await transcribeVideoUrl({ env, videoUrl: fresh });
+      }
       if (!r.ok) return json({ ok: false, code: r.code, error: r.reason }, r.code === 'NO_ASR_KEY' || r.code === 'NO_VIDEO' ? 400 : 502);
       await db.prepare('UPDATE contents SET transcript = ?, updated_at = ? WHERE id = ?').bind(r.text, now(), id).run();
-      return json({ ok: true, transcript: r.text, model: r.model });
+      return json({ ok: true, transcript: r.text, model: r.model, provider: r.provider || '' });
     }
 
     // POST /api/contents/:id/deep-diagnose —— AI 深度复盘：数据归因 + 定点改法 + 母体裂变
@@ -1259,6 +1346,9 @@ export async function onRequest({ request, env }) {
       });
       // 底图要填进画面卡片：按模板换算生图比例（如横版左文右图 → 生 3:4 竖图），画布比例另带回来
       const imgRatio = coverImageRatio(body.ratio || '3:4', body.template || '');
+      if (!String(env.AGNES_API_KEY || '').trim()) {
+        return fail('尚未配置 AGNES_API_KEY；当前封面仍会按文案自动画出场景设计图，配好密钥后即可再生成真人/生活实拍底图', 400);
+      }
       const result = await generateCoverImage({ env, prompt, ratio: imgRatio, size: body.size || '1K' });
       return json({ ...result, canvasRatio: body.ratio || '3:4' });
     }
@@ -1485,7 +1575,7 @@ export async function onRequest({ request, env }) {
     }
 
     // ───────────────── 非阻塞：通用后台推进（打开页面 / 定时调用都可以） ─────────────────
-    if (request.method === 'POST' && parts.length === 2 && parts[0] === 'pipeline' && parts[1] === 'status') {
+    if (parts.length === 2 && parts[0] === 'pipeline' && parts[1] === 'status') {
       const rows = await db.prepare('SELECT * FROM runs ORDER BY created_at DESC LIMIT 40').all();
       return json({ runs: (rows.results || []).map(parseRun), active: await activeRunCount() });
     }
